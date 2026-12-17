@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#pragma once
+
+#include <string>
+
+namespace moss
+{
+inline const std::string& get_moss_attention_cm_shader(bool convert_p)
+{
+    static const std::string base_shader =
+        std::string(R"moss_glsl(@moss_attention_cm_p0@)moss_glsl")
+        + R"moss_glsl(@moss_attention_cm_p1@)moss_glsl"
+        + R"moss_glsl(@moss_attention_cm_p2@)moss_glsl";
+    static const std::string convert_p_shader = [&]() {
+        std::string s = base_shader;
+        const size_t pos = s.find("#version 450\n");
+        if (pos != std::string::npos)
+            s.insert(pos + 13, "#define H3_ATTENTION_CONVERT_P 1\n");
+        return s;
+    }();
+    return convert_p ? convert_p_shader : base_shader;
+}
+} // namespace moss

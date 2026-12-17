@@ -24,10 +24,25 @@ add_executable(moss-ncnn-vulkan
     vae.cpp
     vae_tiles.cpp
     image_io.cpp
+    layers/dit_fused_ops.cpp
     layers/gated_deltanet.cpp)
+
+set(_moss_attn_shader "${CMAKE_CURRENT_SOURCE_DIR}/shader/moss_attention_cm.comp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_moss_attn_shader}")
+file(READ "${_moss_attn_shader}" _moss_attn_src)
+string(LENGTH "${_moss_attn_src}" _moss_attn_len)
+math(EXPR _moss_c0 "${_moss_attn_len} / 3")
+math(EXPR _moss_c1 "${_moss_attn_len} / 3")
+math(EXPR _moss_c2 "${_moss_attn_len} - ${_moss_c0} - ${_moss_c1}")
+string(SUBSTRING "${_moss_attn_src}" 0 ${_moss_c0} moss_attention_cm_p0)
+string(SUBSTRING "${_moss_attn_src}" ${_moss_c0} ${_moss_c1} moss_attention_cm_p1)
+math(EXPR _moss_off2 "${_moss_c0} + ${_moss_c1}")
+string(SUBSTRING "${_moss_attn_src}" ${_moss_off2} ${_moss_c2} moss_attention_cm_p2)
+configure_file(shader/moss_attention_shaders.h.in moss_attention_shaders.h @ONLY)
 
 target_include_directories(moss-ncnn-vulkan PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ncnn/src/layer"
     "${CMAKE_CURRENT_BINARY_DIR}")
 
 target_compile_features(moss-ncnn-vulkan PRIVATE cxx_std_17)
@@ -71,10 +86,12 @@ add_executable(moss_unit_tests
     vae.cpp
     vae_tiles.cpp
     image_io.cpp
+    layers/dit_fused_ops.cpp
     layers/gated_deltanet.cpp)
 
 target_include_directories(moss_unit_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ncnn/src/layer"
     "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(moss_unit_tests PRIVATE cxx_std_17)
 target_compile_options(moss_unit_tests PRIVATE ${moss_cxx_options})
