@@ -39,6 +39,7 @@ void compute_rope_4d(int height, int width, int text_length, int head_dim, float
 bool single_block_forward(std::string& error, ncnn::VulkanDevice* vkdev, bool use_bf16,
     const DitBlockWeights& weights, const ncnn::Mat& x, const ncnn::Mat& cos_cache, const ncnn::Mat& sin_cache,
     const ncnn::Mat& modulation, ncnn::Mat& out);
+bool bench_dit_layer_2k(std::string& error, const std::string& model_dir);
 
 class DitRunner
 {

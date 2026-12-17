@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -378,8 +379,18 @@ bool test_vae_real_weights()
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-dit-2k") == 0)
+    {
+        std::string error;
+        if (!moss::bench_dit_layer_2k(error, kModelDir))
+        {
+            std::fprintf(stderr, "BENCH FAIL: %s\n", error.c_str());
+            return 1;
+        }
+        return 0;
+    }
     if (!test_safetensors())
         return 1;
     if (!test_scheduler())

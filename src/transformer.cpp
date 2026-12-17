@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transformer.h"
 
+#include "layers/dit_fused_ops.h"
 #include "moss_config.h"
 #include "safetensors.h"
 #include "scheduler.h"
@@ -10,6 +11,10 @@
 #include <mat.h>
 #include <net.h>
 #include <pipelinecache.h>
+#if NCNN_VULKAN
+#include <command.h>
+#include <layer/vulkan/gemm_vulkan.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -376,8 +381,10 @@ struct VulkanRuntimeContext
 };
 
 void configure_net_options(ncnn::Net& net, ncnn::VulkanDevice* vkdev, bool use_bf16,
-    const VulkanRuntimeContext* vk_ctx = nullptr, bool weights_in_host_memory = false)
+    const VulkanRuntimeContext* vk_ctx = nullptr, bool weights_in_host_memory = false,
+    ncnn::VkAllocator* override_blob_allocator = nullptr)
 {
+    register_dit_fused_layers(net);
     net.opt.use_vulkan_compute = (vkdev != nullptr);
 #if NCNN_VULKAN
     if (vkdev != nullptr)
@@ -387,10 +394,11 @@ void configure_net_options(ncnn::Net& net, ncnn::VulkanDevice* vkdev, bool use_b
         {
             if (vk_ctx->pipeline_cache)
                 net.opt.pipeline_cache = vk_ctx->pipeline_cache.get();
-            if (vk_ctx->blob_vkallocator)
+            ncnn::VkAllocator* blob_alloc = override_blob_allocator ? override_blob_allocator : vk_ctx->blob_vkallocator;
+            if (blob_alloc)
             {
-                net.opt.blob_vkallocator = vk_ctx->blob_vkallocator;
-                net.opt.workspace_vkallocator = vk_ctx->blob_vkallocator;
+                net.opt.blob_vkallocator = blob_alloc;
+                net.opt.workspace_vkallocator = blob_alloc;
             }
             if (vk_ctx->staging_vkallocator)
                 net.opt.staging_vkallocator = vk_ctx->staging_vkallocator;
@@ -398,6 +406,7 @@ void configure_net_options(ncnn::Net& net, ncnn::VulkanDevice* vkdev, bool use_b
     }
 #else
     (void)vk_ctx;
+    (void)override_blob_allocator;
 #endif
     net.opt.use_bf16_storage = use_bf16;
     net.opt.use_bf16_packed = use_bf16;
@@ -405,7 +414,7 @@ void configure_net_options(ncnn::Net& net, ncnn::VulkanDevice* vkdev, bool use_b
     net.opt.use_fp16_packed = false;
     net.opt.use_fp16_storage = false;
     net.opt.use_fp16_arithmetic = false;
-    net.opt.use_packing_layout = true;
+    net.opt.use_packing_layout = false;
     net.opt.use_local_pool_allocator = false;
     net.opt.use_weights_in_host_memory = weights_in_host_memory;
 }
@@ -414,7 +423,7 @@ std::string build_single_block_param()
 {
     std::ostringstream p;
     p << "7767517\n"
-      << "54 62\n"
+      << "29 35\n"
       << "Input x 0 1 x\n"
       << "Input cos 0 1 cos\n"
       << "Input sin 0 1 sin\n"
@@ -425,50 +434,25 @@ std::string build_single_block_param()
       << "Input shift_f 0 1 shift_f\n"
       << "Input gate_f 0 1 gate_f\n"
       << "Split sp_x 1 2 x x_res x_norm\n"
-      << "RMSNorm norm1 1 1 x_norm n1 0=" << kDitHiddenSize << " 1=1e-6 2=1\n"
-      << "BinaryOp mul_sa 2 1 n1 scale_a1 n1_s 0=2\n"
-      << "BinaryOp add_sa 2 1 n1_s shift_a y_a 0=0\n"
-      << "Split sp_ya 1 3 y_a ya_q ya_k ya_v\n"
-      << "InnerProduct proj_q 1 1 ya_q q_lin 0=" << kDitHiddenSize << " 1=0 2=" << (kDitHiddenSize * kDitHiddenSize) << "\n"
-      << "InnerProduct proj_k 1 1 ya_k k_lin 0=" << kDitHiddenSize << " 1=0 2=" << (kDitHiddenSize * kDitHiddenSize) << "\n"
-      << "InnerProduct proj_v 1 1 ya_v v_lin 0=" << kDitHiddenSize << " 1=0 2=" << (kDitHiddenSize * kDitHiddenSize) << "\n"
-      << "Reshape rs_q 1 1 q_lin q_r 0=" << kDitHeadDim << " 1=" << kDitNumHeads << " 2=-1\n"
-      << "Permute pm_q 1 1 q_r q_h 0=2\n"
-      << "RMSNorm q_norm 1 1 q_h q_hn 0=" << kDitHeadDim << " 1=1e-6 2=1\n"
-      << "Reshape rs_k 1 1 k_lin k_r 0=" << kDitHeadDim << " 1=" << kDitNumHeads << " 2=-1\n"
-      << "Permute pm_k 1 1 k_r k_h 0=2\n"
-      << "RMSNorm k_norm 1 1 k_h k_hn 0=" << kDitHeadDim << " 1=1e-6 2=1\n"
-      << "Reshape rs_v 1 1 v_lin v_r 0=" << kDitHeadDim << " 1=" << kDitNumHeads << " 2=-1\n"
-      << "Permute pm_v 1 1 v_r v_h 0=2\n"
+      << "MossAdaRMSNorm norm1 3 1 x_norm scale_a1 shift_a y_a 0=" << kDitHiddenSize << " 1=1e-6\n"
+      << "Gemm proj_qkv 1 1 y_a qkv_lin 3=1 5=1 8=" << (3 * kDitHiddenSize) << " 9=" << kDitHiddenSize << "\n"
+      << "Split sp_qkv 1 3 qkv_lin qkv_q qkv_k qkv_v\n"
       << "Split sp_cos 1 2 cos cos_q cos_k\n"
       << "Split sp_sin 1 2 sin sin_q sin_k\n"
-      << "RotaryEmbed rope_q 3 1 q_hn cos_q sin_q q_rot 0=0\n"
-      << "RotaryEmbed rope_k 3 1 k_hn cos_k sin_k k_rot 0=0\n"
-      << "SDPA sdpa 3 1 q_rot k_rot v_h attn_h 5=0 6=0.08838834764831845 7=0\n"
+      << "MossQKRopeNorm q_norm 3 1 qkv_q cos_q sin_q q_rot 0=" << kDitNumHeads << " 1=" << kDitHeadDim << " 2=1e-6 3=0\n"
+      << "MossQKRopeNorm k_norm 3 1 qkv_k cos_k sin_k k_rot 0=" << kDitNumHeads << " 1=" << kDitHeadDim << " 2=1e-6 3=" << kDitHiddenSize << "\n"
+      << "MossVPermute v_prep 1 1 qkv_v v_h 0=" << kDitNumHeads << " 1=" << kDitHeadDim << " 2=" << (2 * kDitHiddenSize) << "\n"
+      << "MossFlashAttention sdpa 3 1 q_rot k_rot v_h attn_h 0=0.08838834764831845\n"
       << "Permute pm_attn 1 1 attn_h attn_r 0=2\n"
       << "Reshape rs_attn 1 1 attn_r attn_flat 0=" << kDitHiddenSize << " 1=-1\n"
-      << "InnerProduct proj_o 1 1 attn_flat o_out 0=" << kDitHiddenSize << " 1=0 2=" << (kDitHiddenSize * kDitHiddenSize) << "\n"
-      << "BinaryOp mul_ga 2 1 o_out gate_a o_gated 0=2\n"
-      << "BinaryOp add_xa 2 1 x_res o_gated x_mid 0=0\n"
+      << "Gemm proj_o 1 1 attn_flat o_out 3=1 5=1 8=" << kDitHiddenSize << " 9=" << kDitHiddenSize << "\n"
+      << "MossGatedResidual res_a 3 1 x_res o_out gate_a x_mid\n"
       << "Split sp_xm 1 2 x_mid xm_res xm_norm\n"
-      << "RMSNorm norm2 1 1 xm_norm n2 0=" << kDitHiddenSize << " 1=1e-6 2=1\n"
-      << "BinaryOp mul_sf 2 1 n2 scale_f1 n2_s 0=2\n"
-      << "BinaryOp add_sf 2 1 n2_s shift_f y_f 0=0\n"
-      << "InnerProduct ffn_up_gate 1 1 y_f ffn_ug 0=" << (2 * kDitFfnSize) << " 1=0 2=" << (2 * kDitFfnSize * kDitHiddenSize) << "\n"
-      << "Slice sl_ug 1 2 ffn_ug hidden gate -23300=2," << kDitFfnSize << "," << kDitFfnSize << " 1=1\n"
-      << "Split sp_gate 1 2 gate gate_a1 gate_a2\n"
-      << "BinaryOp gate_div4 1 1 gate_a1 gate_d4 0=3 1=1 2=4.0\n"
-      << "UnaryOp gate_tanh 1 1 gate_d4 gate_th 0=16\n"
-      << "Sigmoid gate_sig 1 1 gate_a2 gate_sg\n"
-      << "BinaryOp gate_mul 2 1 gate_th gate_sg gate_m 0=2\n"
-      << "BinaryOp gate_sc4 1 1 gate_m gate_final 0=2 1=1 2=4.0\n"
-      << "BinaryOp hid_div25 1 1 hidden hid_d25 0=3 1=1 2=25.0\n"
-      << "UnaryOp hid_tanh 1 1 hid_d25 hid_th 0=16\n"
-      << "BinaryOp hid_sc25 1 1 hid_th hid_final 0=2 1=1 2=25.0\n"
-      << "BinaryOp situ_mul 2 1 gate_final hid_final situ_out 0=2\n"
-      << "InnerProduct ffn_down 1 1 situ_out ffn_out 0=" << kDitHiddenSize << " 1=0 2=" << (kDitHiddenSize * kDitFfnSize) << "\n"
-      << "BinaryOp mul_gf 2 1 ffn_out gate_f ffn_gated 0=2\n"
-      << "BinaryOp add_xf 2 1 xm_res ffn_gated out 0=0\n";
+      << "MossAdaRMSNorm norm2 3 1 xm_norm scale_f1 shift_f y_f 0=" << kDitHiddenSize << " 1=1e-6\n"
+      << "Gemm ffn_up_gate 1 1 y_f ffn_ug 3=1 5=1 8=" << (2 * kDitFfnSize) << " 9=" << kDitHiddenSize << "\n"
+      << "MossSitu situ 1 1 ffn_ug situ_out 0=" << kDitFfnSize << "\n"
+      << "Gemm ffn_down 1 1 situ_out ffn_out 3=1 5=1 8=" << kDitHiddenSize << " 9=" << kDitFfnSize << "\n"
+      << "MossGatedResidual res_f 3 1 xm_res ffn_out gate_f out\n";
     return p.str();
 }
 
@@ -496,7 +480,7 @@ std::string build_text_block_param()
       << "Split sp_sin 1 2 sin sin_q sin_k\n"
       << "RotaryEmbed rope_q 3 1 q_hn cos_q sin_q q_rot 0=0\n"
       << "RotaryEmbed rope_k 3 1 k_hn cos_k sin_k k_rot 0=0\n"
-      << "SDPA sdpa 3 1 q_rot k_rot v_h attn_h 5=0 6=0.08838834764831845 7=0\n"
+      << "MossFlashAttention sdpa 3 1 q_rot k_rot v_h attn_h 0=0.08838834764831845\n"
       << "Permute pm_attn 1 1 attn_h attn_r 0=2\n"
       << "Reshape rs_attn 1 1 attn_r attn_flat 0=" << kDitHiddenSize << " 1=-1\n"
       << "InnerProduct proj 1 1 attn_flat o_out 0=" << kDitHiddenSize << " 1=1 2=" << (kDitHiddenSize * kDitHiddenSize) << "\n"
@@ -772,12 +756,16 @@ bool single_block_forward_with_ctx(std::string& error, ncnn::VulkanDevice* vkdev
     const ncnn::Mat scale_f1 = make_row_mat(4, 1.0f);
     const ncnn::Mat gate_f = make_row_mat(5, 0.0f);
 
+    std::vector<uint16_t> qkv_w;
+    qkv_w.reserve(weights.q.size() + weights.k.size() + weights.v.size());
+    qkv_w.insert(qkv_w.end(), weights.q.begin(), weights.q.end());
+    qkv_w.insert(qkv_w.end(), weights.k.begin(), weights.k.end());
+    qkv_w.insert(qkv_w.end(), weights.v.begin(), weights.v.end());
+
     std::vector<WeightEntry> entries;
-    entries.reserve(10);
+    entries.reserve(8);
     entries.push_back(f32_entry(weights.norm1, false));
-    entries.push_back(bf16_entry(weights.q, true));
-    entries.push_back(bf16_entry(weights.k, true));
-    entries.push_back(bf16_entry(weights.v, true));
+    entries.push_back(bf16_entry(qkv_w, true));
     entries.push_back(f32_entry(weights.q_norm, false));
     entries.push_back(f32_entry(weights.k_norm, false));
     entries.push_back(bf16_entry(weights.o, true));
@@ -817,14 +805,19 @@ class DitBlockNet
 {
 public:
     bool load(std::string& error, ncnn::VulkanDevice* vkdev, bool use_bf16, const VulkanRuntimeContext* vk_ctx,
-        const DitBlockWeights& weights, bool weights_in_host_memory = false)
+        const DitBlockWeights& weights, bool weights_in_host_memory = false,
+        ncnn::VkAllocator* override_blob_allocator = nullptr)
     {
+        std::vector<uint16_t> qkv_w;
+        qkv_w.reserve(weights.q.size() + weights.k.size() + weights.v.size());
+        qkv_w.insert(qkv_w.end(), weights.q.begin(), weights.q.end());
+        qkv_w.insert(qkv_w.end(), weights.k.begin(), weights.k.end());
+        qkv_w.insert(qkv_w.end(), weights.v.begin(), weights.v.end());
+
         std::vector<WeightEntry> entries;
-        entries.reserve(10);
+        entries.reserve(8);
         entries.push_back(f32_entry(weights.norm1, false));
-        entries.push_back(bf16_entry(weights.q, true));
-        entries.push_back(bf16_entry(weights.k, true));
-        entries.push_back(bf16_entry(weights.v, true));
+        entries.push_back(bf16_entry(qkv_w, true));
         entries.push_back(f32_entry(weights.q_norm, false));
         entries.push_back(f32_entry(weights.k_norm, false));
         entries.push_back(bf16_entry(weights.o, true));
@@ -834,13 +827,20 @@ public:
 
         MemoryDataReader dr(std::move(entries));
         auto net = std::make_unique<ncnn::Net>();
-        configure_net_options(*net, vkdev, use_bf16, vk_ctx, weights_in_host_memory);
+        configure_net_options(*net, vkdev, use_bf16, vk_ctx, weights_in_host_memory, override_blob_allocator);
         const std::string param = build_single_block_param();
         if (net->load_param_mem(param.c_str()) != 0 || net->load_model(dr) != 0)
         {
             error = "failed to load resident DiT block net";
             return false;
         }
+#if NCNN_VULKAN
+        if (override_blob_allocator != nullptr && vk_ctx != nullptr && vk_ctx->blob_vkallocator != nullptr)
+        {
+            net->opt.blob_vkallocator = vk_ctx->blob_vkallocator;
+            net->opt.workspace_vkallocator = vk_ctx->blob_vkallocator;
+        }
+#endif
         net_ = std::move(net);
         is_host_visible_ = weights_in_host_memory;
         return true;
@@ -887,6 +887,77 @@ public:
         }
         return true;
     }
+
+#if NCNN_VULKAN
+    bool run_gpu(std::string& error, ncnn::VulkanDevice* vkdev, const ncnn::VkMat& x_gpu,
+        const ncnn::VkMat& cos_gpu, const ncnn::VkMat& sin_gpu, const ncnn::VkMat& scale_a1_gpu,
+        const ncnn::VkMat& shift_a_gpu, const ncnn::VkMat& gate_a_gpu, const ncnn::VkMat& scale_f1_gpu,
+        const ncnn::VkMat& shift_f_gpu, const ncnn::VkMat& gate_f_gpu, ncnn::VkMat& out_gpu) const
+    {
+        if (!net_ || vkdev == nullptr)
+        {
+            error = "resident DiT block net or Vulkan device is not ready";
+            return false;
+        }
+        ncnn::VkCompute cmd(vkdev);
+        ncnn::Extractor ex = net_->create_extractor();
+        ex.input("x", x_gpu);
+        ex.input("cos", cos_gpu);
+        ex.input("sin", sin_gpu);
+        ex.input("scale_a1", scale_a1_gpu);
+        ex.input("shift_a", shift_a_gpu);
+        ex.input("gate_a", gate_a_gpu);
+        ex.input("scale_f1", scale_f1_gpu);
+        ex.input("shift_f", shift_f_gpu);
+        ex.input("gate_f", gate_f_gpu);
+        if (ex.extract("out", out_gpu, cmd) != 0 || cmd.submit_and_wait() != 0)
+        {
+            error = "failed executing resident DiT block net on GPU";
+            return false;
+        }
+        return true;
+    }
+
+    bool stage_weights_from(const DitBlockNet& src, ncnn::VulkanDevice* vkdev, const ncnn::Option& vram_opt)
+    {
+        if (!net_ || !src.net_ || vkdev == nullptr)
+            return false;
+        const auto& src_layers = src.net_->layers();
+        const auto& dst_layers = net_->layers();
+        if (src_layers.size() != dst_layers.size())
+            return false;
+
+        ncnn::VkCompute cmd(vkdev);
+        for (size_t i = 0; i < src_layers.size(); ++i)
+        {
+            ncnn::Layer* sl = src_layers[i];
+            ncnn::Layer* dl = dst_layers[i];
+            if (sl->type == "Gemm" && dl->type == "Gemm")
+            {
+                const auto* sg = static_cast<const ncnn::Gemm_vulkan*>(sl);
+                auto* dg = static_cast<ncnn::Gemm_vulkan*>(dl);
+                dg->B_data_gpu.release();
+                cmd.record_clone(sg->B_data_gpu, dg->B_data_gpu, vram_opt);
+                if (!sg->B_data_bf16_scales_gpu.empty())
+                {
+                    dg->B_data_bf16_scales_gpu.release();
+                    cmd.record_clone(sg->B_data_bf16_scales_gpu, dg->B_data_bf16_scales_gpu, vram_opt);
+                }
+                if (!sg->B_data_bf16_fallback_gpu.empty())
+                {
+                    dg->B_data_bf16_fallback_gpu.release();
+                    cmd.record_clone(sg->B_data_bf16_fallback_gpu, dg->B_data_bf16_fallback_gpu, vram_opt);
+                }
+            }
+            else if (sl->type == "MossAdaRMSNorm" || sl->type == "MossQKRopeNorm")
+            {
+                if (!clone_dit_fused_layer_weights(sl, dl, cmd, vram_opt))
+                    return false;
+            }
+        }
+        return cmd.submit_and_wait() == 0;
+    }
+#endif
 
     bool is_loaded() const { return net_ != nullptr; }
     bool is_host_visible() const { return is_host_visible_; }
@@ -1026,11 +1097,9 @@ struct DitTierProfile
     int tier3_count = 0;
 };
 
-bool forward_prepared(std::string& error, const RuntimeConfig& config, const ShardedTransformerWeights& store,
-    const VulkanRuntimeContext* vk_ctx, const DitSharedWeights& shared, const DitPreparedCondition& cond,
-    const std::vector<DitBlockNet>* resident_nets, const std::vector<DitBlockWeights>* cached_blocks,
-    const ncnn::Mat& hidden_states, float timestep, const std::vector<int>& skip_layers, ncnn::Mat& out_velocity,
-    DitTierProfile* profile = nullptr)
+bool prepare_dit_step_inputs(std::string& error, const DitSharedWeights& shared, const DitPreparedCondition& cond,
+    const ncnn::Mat& hidden_states, float timestep, ncnn::Mat& out_x, ncnn::Mat& out_mod,
+    std::vector<float>& out_head_mod)
 {
     if (hidden_states.dims != 3 || hidden_states.c != kVaeLatentChannels)
     {
@@ -1041,12 +1110,7 @@ bool forward_prepared(std::string& error, const RuntimeConfig& config, const Sha
     const int width = hidden_states.w;
     const int video_len = height * width;
     const int text_len = cond.text_len;
-    std::unordered_set<int> skip_set(skip_layers.begin(), skip_layers.end());
 
-    ncnn::VulkanDevice* vkdev = vk_ctx ? vk_ctx->vkdev : nullptr;
-    const bool use_bf16 = (config.precision == PrecisionMode::BF16);
-
-    // 1. Timestep sinusoid (fp64) -> time_embedding -> modulation + head_modulation (fp32).
     std::vector<float> time_emb_in(kDitFreqDim);
     const int half = kDitFreqDim / 2;
     for (int i = 0; i < half; ++i)
@@ -1066,15 +1130,13 @@ bool forward_prepared(std::string& error, const RuntimeConfig& config, const Sha
     linear_cpu(t_hidden.data(), 1, kDitHiddenSize, kDitHiddenSize, shared.te2_w.data(), shared.te2_b.data(),
         t_vec.data());
 
-    ncnn::Mat modulation(kDitHiddenSize, 6);
-    linear_cpu(t_vec.data(), 1, kDitHiddenSize, 6 * kDitHiddenSize, shared.mod_w.data(), shared.mod_b.data(),
-        modulation);
+    out_mod.create(kDitHiddenSize, 6);
+    linear_cpu(t_vec.data(), 1, kDitHiddenSize, 6 * kDitHiddenSize, shared.mod_w.data(), shared.mod_b.data(), out_mod);
 
-    std::vector<float> head_mod(2 * kDitHiddenSize);
+    out_head_mod.resize(2 * kDitHiddenSize);
     linear_cpu(t_vec.data(), 1, kDitHiddenSize, 2 * kDitHiddenSize, shared.head_w.data(), shared.head_b.data(),
-        head_mod.data());
+        out_head_mod.data());
 
-    // 2. Video embedder: [128, H, W] -> [H*W, 128] -> [H*W, 3072].
     ncnn::Mat video_flat(kVaeLatentChannels, video_len);
     for (int c = 0; c < kVaeLatentChannels; ++c)
     {
@@ -1098,72 +1160,17 @@ bool forward_prepared(std::string& error, const RuntimeConfig& config, const Sha
         }
     }
 
-    // 3. Concatenate [video, cached text] -> [H*W + S, 3072].
-    ncnn::Mat x(kDitHiddenSize, video_len + text_len);
-    std::memcpy(x.data, video_tokens.data, static_cast<size_t>(kDitHiddenSize) * video_len * sizeof(float));
-    std::memcpy(x.row(video_len), cond.text_tokens.data, static_cast<size_t>(kDitHiddenSize) * text_len * sizeof(float));
+    out_x.create(kDitHiddenSize, video_len + text_len);
+    std::memcpy(out_x.data, video_tokens.data, static_cast<size_t>(kDitHiddenSize) * video_len * sizeof(float));
+    std::memcpy(out_x.row(video_len), cond.text_tokens.data,
+        static_cast<size_t>(kDitHiddenSize) * text_len * sizeof(float));
+    return true;
+}
 
-    // 4. Execute Tier 1 (VRAM) & Tier 2 (Host-Visible) pre-packed layers, then Tier 3 (Streamed).
-    for (int layer_idx = 0; layer_idx < kDitLayers; ++layer_idx)
-    {
-        if (skip_set.count(layer_idx))
-            continue;
-        const auto layer_t0 = std::chrono::steady_clock::now();
-        ncnn::Mat next_x;
-        if (resident_nets != nullptr && static_cast<size_t>(layer_idx) < resident_nets->size()
-            && (*resident_nets)[static_cast<size_t>(layer_idx)].is_loaded())
-        {
-            const DitBlockNet& bnet = (*resident_nets)[static_cast<size_t>(layer_idx)];
-            if (!bnet.run(error, x, cond.cos_all, cond.sin_all, modulation, next_x))
-                return false;
-            if (profile != nullptr)
-            {
-                const double ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - layer_t0).count();
-                if (bnet.is_host_visible())
-                {
-                    profile->tier2_ms += ms;
-                    profile->tier2_count++;
-                }
-                else
-                {
-                    profile->tier1_ms += ms;
-                    profile->tier1_count++;
-                }
-            }
-        }
-        else if (cached_blocks != nullptr && static_cast<size_t>(layer_idx) < cached_blocks->size())
-        {
-            if (!single_block_forward_with_ctx(error, vkdev, use_bf16, vk_ctx,
-                    (*cached_blocks)[static_cast<size_t>(layer_idx)], x, cond.cos_all, cond.sin_all, modulation,
-                    next_x))
-                return false;
-            if (profile != nullptr)
-            {
-                profile->tier3_ms += std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - layer_t0).count();
-                profile->tier3_count++;
-            }
-        }
-        else
-        {
-            DitBlockWeights lw;
-            if (!load_layer_weights(error, store, layer_idx, lw))
-                return false;
-            if (!single_block_forward_with_ctx(error, vkdev, use_bf16, vk_ctx, lw, x, cond.cos_all, cond.sin_all,
-                    modulation, next_x))
-                return false;
-            if (profile != nullptr)
-            {
-                profile->tier3_ms += std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - layer_t0).count();
-                profile->tier3_count++;
-            }
-        }
-        x = std::move(next_x);
-    }
-
-    // 5. Final video norm + head modulation + final linear projection.
+bool finalize_dit_velocity(std::string& error, const DitSharedWeights& shared, const ncnn::Mat& x,
+    const std::vector<float>& head_mod, int width, int height, ncnn::Mat& out_velocity)
+{
+    const int video_len = width * height;
     ncnn::Mat video_out(kDitHiddenSize, video_len);
     rmsnorm_cpu(x, shared.final_norm_w.data(), video_out, video_len, kDitHiddenSize, 1e-6f);
 
@@ -1201,12 +1208,457 @@ bool forward_prepared(std::string& error, const RuntimeConfig& config, const Sha
     return true;
 }
 
+#if NCNN_VULKAN
+struct DitGpuStepState
+{
+    ncnn::Option xfer_opt;
+    ncnn::VkMat x_gpu, cos_gpu, sin_gpu;
+    ncnn::VkMat shift_a_gpu, scale_a1_gpu, gate_a_gpu, shift_f_gpu, scale_f1_gpu, gate_f_gpu;
+    bool x_on_gpu = false;
+
+    bool upload(std::string& error, ncnn::VulkanDevice* vkdev, const VulkanRuntimeContext* vk_ctx, bool use_bf16,
+        const ncnn::Mat& x, const ncnn::Mat& cos_all, const ncnn::Mat& sin_all, const ncnn::Mat& modulation)
+    {
+        xfer_opt.use_vulkan_compute = true;
+        xfer_opt.blob_vkallocator = vk_ctx->blob_vkallocator;
+        xfer_opt.workspace_vkallocator = vk_ctx->blob_vkallocator;
+        xfer_opt.staging_vkallocator = vk_ctx->staging_vkallocator;
+        xfer_opt.use_bf16_storage = use_bf16;
+        xfer_opt.use_bf16_packed = use_bf16;
+        xfer_opt.use_fp16_packed = false;
+        xfer_opt.use_fp16_storage = false;
+        xfer_opt.use_fp16_arithmetic = false;
+        xfer_opt.use_packing_layout = false;
+
+        auto make_row_mat = [&](int row_idx, float add_val) {
+            ncnn::Mat m(kDitHiddenSize, 1);
+            const float* src = modulation.row(row_idx);
+            float* dst = m;
+            for (int i = 0; i < kDitHiddenSize; ++i)
+                dst[i] = src[i] + add_val;
+            return m;
+        };
+
+        ncnn::VkCompute cmd(vkdev);
+        cmd.record_upload(x, x_gpu, xfer_opt);
+        cmd.record_upload(cos_all, cos_gpu, xfer_opt);
+        cmd.record_upload(sin_all, sin_gpu, xfer_opt);
+        cmd.record_upload(make_row_mat(0, 0.0f), shift_a_gpu, xfer_opt);
+        cmd.record_upload(make_row_mat(1, 1.0f), scale_a1_gpu, xfer_opt);
+        cmd.record_upload(make_row_mat(2, 0.0f), gate_a_gpu, xfer_opt);
+        cmd.record_upload(make_row_mat(3, 0.0f), shift_f_gpu, xfer_opt);
+        cmd.record_upload(make_row_mat(4, 1.0f), scale_f1_gpu, xfer_opt);
+        cmd.record_upload(make_row_mat(5, 0.0f), gate_f_gpu, xfer_opt);
+        if (cmd.submit_and_wait() != 0)
+        {
+            error = "failed uploading DiT activations to GPU";
+            return false;
+        }
+        x_on_gpu = true;
+        return true;
+    }
+
+    bool sync_to_cpu(std::string& error, ncnn::VulkanDevice* vkdev, ncnn::Mat& x)
+    {
+        if (!x_on_gpu)
+            return true;
+        ncnn::VkCompute cmd(vkdev);
+        ncnn::Mat dl_mat;
+        cmd.record_download(x_gpu, dl_mat, xfer_opt);
+        if (cmd.submit_and_wait() != 0)
+        {
+            error = "failed downloading DiT activations from GPU";
+            return false;
+        }
+        x = std::move(dl_mat);
+        x_gpu.release();
+        x_on_gpu = false;
+        return true;
+    }
+
+    bool run_layer(std::string& error, ncnn::VulkanDevice* vkdev, const DitBlockNet& bnet, const ncnn::Mat& x_cpu)
+    {
+        if (!x_on_gpu)
+        {
+            ncnn::VkCompute cmd(vkdev);
+            cmd.record_upload(x_cpu, x_gpu, xfer_opt);
+            if (cmd.submit_and_wait() != 0)
+            {
+                error = "failed re-uploading DiT activations to GPU";
+                return false;
+            }
+            x_on_gpu = true;
+        }
+        ncnn::VkMat next_x_gpu;
+        if (!bnet.run_gpu(error, vkdev, x_gpu, cos_gpu, sin_gpu, scale_a1_gpu, shift_a_gpu, gate_a_gpu,
+                scale_f1_gpu, shift_f_gpu, gate_f_gpu, next_x_gpu))
+            return false;
+        x_gpu = std::move(next_x_gpu);
+        return true;
+    }
+};
+#endif
+
+bool forward_prepared(std::string& error, const RuntimeConfig& config, const ShardedTransformerWeights& store,
+    const VulkanRuntimeContext* vk_ctx, const DitSharedWeights& shared, const DitPreparedCondition& cond,
+    const std::vector<DitBlockNet>* resident_nets, const std::vector<DitBlockWeights>* cached_blocks,
+    const ncnn::Mat& hidden_states, float timestep, const std::vector<int>& skip_layers, ncnn::Mat& out_velocity,
+    DitTierProfile* profile = nullptr)
+{
+    ncnn::Mat x, modulation;
+    std::vector<float> head_mod;
+    if (!prepare_dit_step_inputs(error, shared, cond, hidden_states, timestep, x, modulation, head_mod))
+        return false;
+
+    const int height = hidden_states.h;
+    const int width = hidden_states.w;
+    std::unordered_set<int> skip_set(skip_layers.begin(), skip_layers.end());
+    ncnn::VulkanDevice* vkdev = vk_ctx ? vk_ctx->vkdev : nullptr;
+    const bool use_bf16 = (config.precision == PrecisionMode::BF16);
+
+    // 4. Execute Tier 1 (VRAM) & Tier 2 (Host-Visible) pre-packed layers, then Tier 3 (Streamed).
+    // Keep activations and modulation tensors on GPU across all resident layers to avoid per-layer CPU<->GPU copies.
+#if NCNN_VULKAN
+    const bool use_gpu_chain = (vkdev != nullptr && vk_ctx != nullptr && vk_ctx->blob_vkallocator != nullptr
+        && vk_ctx->staging_vkallocator != nullptr && resident_nets != nullptr);
+    ncnn::Option xfer_opt;
+    ncnn::VkMat x_gpu, cos_gpu, sin_gpu;
+    ncnn::VkMat shift_a_gpu, scale_a1_gpu, gate_a_gpu, shift_f_gpu, scale_f1_gpu, gate_f_gpu;
+    bool x_on_gpu = false;
+
+    if (use_gpu_chain)
+    {
+        xfer_opt.use_vulkan_compute = true;
+        xfer_opt.blob_vkallocator = vk_ctx->blob_vkallocator;
+        xfer_opt.workspace_vkallocator = vk_ctx->blob_vkallocator;
+        xfer_opt.staging_vkallocator = vk_ctx->staging_vkallocator;
+        xfer_opt.use_bf16_storage = use_bf16;
+        xfer_opt.use_bf16_packed = use_bf16;
+        xfer_opt.use_fp16_packed = false;
+        xfer_opt.use_fp16_storage = false;
+        xfer_opt.use_fp16_arithmetic = false;
+        xfer_opt.use_packing_layout = false;
+
+        auto make_row_mat = [&](int row_idx, float add_val) {
+            ncnn::Mat m(kDitHiddenSize, 1);
+            const float* src = modulation.row(row_idx);
+            float* dst = m;
+            for (int i = 0; i < kDitHiddenSize; ++i)
+                dst[i] = src[i] + add_val;
+            return m;
+        };
+
+        ncnn::VkCompute upload_cmd(vkdev);
+        upload_cmd.record_upload(x, x_gpu, xfer_opt);
+        upload_cmd.record_upload(cond.cos_all, cos_gpu, xfer_opt);
+        upload_cmd.record_upload(cond.sin_all, sin_gpu, xfer_opt);
+        upload_cmd.record_upload(make_row_mat(0, 0.0f), shift_a_gpu, xfer_opt);
+        upload_cmd.record_upload(make_row_mat(1, 1.0f), scale_a1_gpu, xfer_opt);
+        upload_cmd.record_upload(make_row_mat(2, 0.0f), gate_a_gpu, xfer_opt);
+        upload_cmd.record_upload(make_row_mat(3, 0.0f), shift_f_gpu, xfer_opt);
+        upload_cmd.record_upload(make_row_mat(4, 1.0f), scale_f1_gpu, xfer_opt);
+        upload_cmd.record_upload(make_row_mat(5, 0.0f), gate_f_gpu, xfer_opt);
+        if (upload_cmd.submit_and_wait() != 0)
+        {
+            error = "failed uploading DiT activations to GPU";
+            return false;
+        }
+        x_on_gpu = true;
+    }
+
+    auto sync_x_to_cpu = [&]() -> bool {
+        if (!x_on_gpu)
+            return true;
+        ncnn::VkCompute dl_cmd(vkdev);
+        ncnn::Mat dl_mat;
+        dl_cmd.record_download(x_gpu, dl_mat, xfer_opt);
+        if (dl_cmd.submit_and_wait() != 0)
+        {
+            error = "failed downloading DiT activations from GPU";
+            return false;
+        }
+        if (xfer_opt.use_packing_layout && dl_mat.elempack != 1)
+        {
+            ncnn::Mat unpacked;
+            ncnn::convert_packing(dl_mat, unpacked, 1, xfer_opt);
+            dl_mat = std::move(unpacked);
+        }
+        x = std::move(dl_mat);
+        x_gpu.release();
+        x_on_gpu = false;
+        return true;
+    };
+#endif
+
+    for (int layer_idx = 0; layer_idx < kDitLayers; ++layer_idx)
+    {
+        if (skip_set.count(layer_idx))
+            continue;
+        const auto layer_t0 = std::chrono::steady_clock::now();
+        if (resident_nets != nullptr && static_cast<size_t>(layer_idx) < resident_nets->size()
+            && (*resident_nets)[static_cast<size_t>(layer_idx)].is_loaded())
+        {
+            const DitBlockNet& bnet = (*resident_nets)[static_cast<size_t>(layer_idx)];
+#if NCNN_VULKAN
+            if (use_gpu_chain)
+            {
+                if (!x_on_gpu)
+                {
+                    ncnn::VkCompute reup_cmd(vkdev);
+                    reup_cmd.record_upload(x, x_gpu, xfer_opt);
+                    if (reup_cmd.submit_and_wait() != 0)
+                    {
+                        error = "failed re-uploading DiT activations to GPU";
+                        return false;
+                    }
+                    x_on_gpu = true;
+                }
+                ncnn::VkMat next_x_gpu;
+                if (!bnet.run_gpu(error, vkdev, x_gpu, cos_gpu, sin_gpu, scale_a1_gpu, shift_a_gpu, gate_a_gpu,
+                        scale_f1_gpu, shift_f_gpu, gate_f_gpu, next_x_gpu))
+                    return false;
+                x_gpu = std::move(next_x_gpu);
+            }
+            else
+#endif
+            {
+                ncnn::Mat next_x;
+                if (!bnet.run(error, x, cond.cos_all, cond.sin_all, modulation, next_x))
+                    return false;
+                x = std::move(next_x);
+            }
+            if (profile != nullptr)
+            {
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - layer_t0).count();
+                if (bnet.is_host_visible())
+                {
+                    profile->tier2_ms += ms;
+                    profile->tier2_count++;
+                }
+                else
+                {
+                    profile->tier1_ms += ms;
+                    profile->tier1_count++;
+                }
+            }
+        }
+        else if (cached_blocks != nullptr && static_cast<size_t>(layer_idx) < cached_blocks->size())
+        {
+#if NCNN_VULKAN
+            if (!sync_x_to_cpu())
+                return false;
+#endif
+            ncnn::Mat next_x;
+            if (!single_block_forward_with_ctx(error, vkdev, use_bf16, vk_ctx,
+                    (*cached_blocks)[static_cast<size_t>(layer_idx)], x, cond.cos_all, cond.sin_all, modulation,
+                    next_x))
+                return false;
+            x = std::move(next_x);
+            if (profile != nullptr)
+            {
+                profile->tier3_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - layer_t0).count();
+                profile->tier3_count++;
+            }
+        }
+        else
+        {
+#if NCNN_VULKAN
+            if (!sync_x_to_cpu())
+                return false;
+#endif
+            DitBlockWeights lw;
+            if (!load_layer_weights(error, store, layer_idx, lw))
+                return false;
+            ncnn::Mat next_x;
+            if (!single_block_forward_with_ctx(error, vkdev, use_bf16, vk_ctx, lw, x, cond.cos_all, cond.sin_all,
+                    modulation, next_x))
+                return false;
+            x = std::move(next_x);
+            if (profile != nullptr)
+            {
+                profile->tier3_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - layer_t0).count();
+                profile->tier3_count++;
+            }
+        }
+    }
+
+#if NCNN_VULKAN
+    if (!sync_x_to_cpu())
+        return false;
+#endif
+
+    // 5. Final video norm + head modulation + final linear projection.
+    return finalize_dit_velocity(error, shared, x, head_mod, width, height, out_velocity);
+}
+
 bool single_block_forward(std::string& error, ncnn::VulkanDevice* vkdev, bool use_bf16,
     const DitBlockWeights& weights, const ncnn::Mat& x, const ncnn::Mat& cos_cache, const ncnn::Mat& sin_cache,
     const ncnn::Mat& modulation, ncnn::Mat& out)
 {
     return single_block_forward_with_ctx(error, vkdev, use_bf16, nullptr, weights, x, cos_cache, sin_cache,
         modulation, out);
+}
+
+bool bench_dit_layer_2k(std::string& error, const std::string& model_dir)
+{
+#if !NCNN_VULKAN
+    error = "Vulkan is disabled";
+    return false;
+#else
+    ShardedTransformerWeights store;
+    if (!store.open(error, model_dir))
+        return false;
+    DitBlockWeights lw;
+    if (!load_layer_weights(error, store, 0, lw))
+        return false;
+
+    VulkanRuntimeContext vk_ctx;
+    if (!vk_ctx.init(0))
+    {
+        error = "failed to init VulkanRuntimeContext";
+        return false;
+    }
+
+    ncnn::Option xfer_opt;
+    xfer_opt.use_vulkan_compute = true;
+    xfer_opt.blob_vkallocator = vk_ctx.blob_vkallocator;
+    xfer_opt.workspace_vkallocator = vk_ctx.blob_vkallocator;
+    xfer_opt.staging_vkallocator = vk_ctx.staging_vkallocator;
+    xfer_opt.use_bf16_storage = true;
+    xfer_opt.use_bf16_packed = true;
+    xfer_opt.use_fp16_packed = false;
+    xfer_opt.use_fp16_storage = false;
+    xfer_opt.use_fp16_arithmetic = false;
+    xfer_opt.use_packing_layout = false;
+
+    {
+        DitBlockNet bnet;
+        if (!bnet.load(error, vk_ctx.vkdev, true, &vk_ctx, lw, false))
+            return false;
+
+        auto bench_seq = [&](int seq_len, const char* tag) -> bool {
+        ncnn::Mat x(kDitHiddenSize, seq_len);
+        x.fill(0.01f);
+        ncnn::Mat cos_m(kDitHeadDim / 2, seq_len), sin_m(kDitHeadDim / 2, seq_len);
+        cos_m.fill(1.0f);
+        sin_m.fill(0.0f);
+        ncnn::Mat row1(kDitHiddenSize, 1);
+        row1.fill(1.0f);
+        ncnn::Mat row0(kDitHiddenSize, 1);
+        row0.fill(0.0f);
+
+        ncnn::VkMat x_g, cos_g, sin_g, s_a, sh_a, g_a, s_f, sh_f, g_f;
+        ncnn::VkCompute up(vk_ctx.vkdev);
+        up.record_upload(x, x_g, xfer_opt);
+        up.record_upload(cos_m, cos_g, xfer_opt);
+        up.record_upload(sin_m, sin_g, xfer_opt);
+        up.record_upload(row1, s_a, xfer_opt);
+        up.record_upload(row0, sh_a, xfer_opt);
+        up.record_upload(row1, g_a, xfer_opt);
+        up.record_upload(row1, s_f, xfer_opt);
+        up.record_upload(row0, sh_f, xfer_opt);
+        up.record_upload(row1, g_f, xfer_opt);
+        if (up.submit_and_wait() != 0)
+        {
+            error = "upload failed in bench_dit_layer_2k";
+            return false;
+        }
+
+        ncnn::VkMat out_g;
+        if (!bnet.run_gpu(error, vk_ctx.vkdev, x_g, cos_g, sin_g, s_a, sh_a, g_a, s_f, sh_f, g_f, out_g))
+            return false;
+        out_g.release();
+
+        double total_ms = 0.0;
+        for (int it = 0; it < 2; ++it)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!bnet.run_gpu(error, vk_ctx.vkdev, x_g, cos_g, sin_g, s_a, sh_a, g_a, s_f, sh_f, g_f, out_g))
+                return false;
+            total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            out_g.release();
+        }
+        const MemorySnapshot mem = query_memory(error, vk_ctx.vkdev);
+        error.clear();
+        std::fprintf(stdout, "  [BENCH] DiT Layer 0 (%s, S=%d): %.2f ms/layer | VRAM=%llu MiB\n",
+            tag, seq_len, total_ms * 0.5,
+            static_cast<unsigned long long>(mem.device_usage / (1024ULL * 1024ULL)));
+        return true;
+    };
+
+        if (!bench_seq(1050, "512x512") || !bench_seq(16400, "2048x2048"))
+            return false;
+    }
+    vk_ctx.blob_vkallocator->clear();
+
+    // Standalone SDPA vs MossFlashAttention benchmark at S=16400, H=24, D=128
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        ncnn::Net sdpa_net;
+        configure_net_options(sdpa_net, vk_ctx.vkdev, true, &vk_ctx);
+        const char* sdpa_param = (mode == 0)
+            ? "7767517\n4 4\nInput q 0 1 q\nInput k 0 1 k\nInput v 0 1 v\n"
+              "SDPA sdpa 3 1 q k v out 5=0 6=0.08838834764831845 7=0\n"
+            : "7767517\n4 4\nInput q 0 1 q\nInput k 0 1 k\nInput v 0 1 v\n"
+              "MossFlashAttention sdpa 3 1 q k v out 0=0.08838834764831845\n";
+        MemoryDataReader empty_dr({});
+        if (sdpa_net.load_param_mem(sdpa_param) != 0 || sdpa_net.load_model(empty_dr) != 0)
+        {
+            error = "failed to load standalone attention param";
+            return false;
+        }
+        {
+            ncnn::Mat q(128, 16400, 24);
+            q.fill(0.01f);
+            ncnn::VkMat q_g, k_g, v_g;
+        ncnn::VkCompute up(vk_ctx.vkdev);
+        up.record_upload(q, q_g, xfer_opt);
+        up.record_upload(q, k_g, xfer_opt);
+        up.record_upload(q, v_g, xfer_opt);
+        if (up.submit_and_wait() != 0)
+        {
+            error = "failed uploading attention bench tensors";
+            return false;
+        }
+        auto run_sdpa = [&](double& out_ms) -> bool {
+            const auto t0 = std::chrono::steady_clock::now();
+            ncnn::VkCompute cmd(vk_ctx.vkdev);
+            ncnn::Extractor ex = sdpa_net.create_extractor();
+            ex.input("q", q_g);
+            ex.input("k", k_g);
+            ex.input("v", v_g);
+            ncnn::VkMat out_g;
+            if (ex.extract("out", out_g, cmd) != 0 || cmd.submit_and_wait() != 0)
+                return false;
+            out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return true;
+        };
+        double ms = 0.0;
+        if (!run_sdpa(ms))
+        {
+            error = "attention warmup failed";
+            return false;
+        }
+        double sum_ms = 0.0;
+        for (int it = 0; it < 2; ++it)
+        {
+            if (!run_sdpa(ms))
+            {
+                error = "attention bench failed";
+                return false;
+            }
+            sum_ms += ms;
+        }
+            std::fprintf(stdout, "  [BENCH] Standalone %s (S=16400, H=24, D=128): %.2f ms\n",
+                (mode == 0) ? "SDPA" : "MossFlashAttention", sum_ms * 0.5);
+        }
+        vk_ctx.blob_vkallocator->clear();
+    }
+    return true;
+#endif
 }
 
 bool DitRunner::forward_single(std::string& error, const RuntimeConfig& config, const ncnn::Mat& hidden_states,
@@ -1311,12 +1763,19 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
         else
             effective_vram = mem.vram_available;
 
-        const uint64_t reserve_bytes = (pixels > 1024ULL * 1024ULL)
-            ? (2800ULL * 1024ULL * 1024ULL)
-            : ((pixels > 512ULL * 512ULL) ? (1800ULL * 1024ULL * 1024ULL) : (1280ULL * 1024ULL * 1024ULL));
-        if (effective_vram > reserve_bytes)
-            target_vram_resident = std::min<int>(kDitLayers,
-                static_cast<int>((effective_vram - reserve_bytes) / layer_bytes));
+        if (pixels > 1024ULL * 1024ULL && effective_vram < 12ULL * 1024ULL * 1024ULL * 1024ULL)
+        {
+            target_vram_resident = 0;
+        }
+        else
+        {
+            const uint64_t reserve_bytes = (pixels > 1024ULL * 1024ULL)
+                ? (4500ULL * 1024ULL * 1024ULL)
+                : ((pixels > 512ULL * 512ULL) ? (2100ULL * 1024ULL * 1024ULL) : (1580ULL * 1024ULL * 1024ULL));
+            if (effective_vram > reserve_bytes)
+                target_vram_resident = std::min<int>(kDitLayers,
+                    static_cast<int>((effective_vram - reserve_bytes) / layer_bytes));
+        }
 
         const uint64_t host_limit = std::min(mem.ram_available, mem.host_visible_available);
         const uint64_t ram_reserve = 4096ULL * 1024ULL * 1024ULL;
@@ -1388,7 +1847,43 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
         actual_vram, kDitLayers, actual_host, kDitLayers, streamed_total, kDitLayers);
     std::fflush(stdout);
 
-    const std::vector<int> uncond_skip_layers = { 22 };
+#if NCNN_VULKAN
+    // Single Device-Local VRAM staging slot for Tier 2 (Host-Visible) layers:
+    // synchronous DMA (~42 ms) + Layer-Major CFG (cond + uncond) avoids WDDM queue contention
+    // and cuts peak VRAM well below 3 GiB with zero precision loss.
+    struct VramStagingSlot
+    {
+        ncnn::VulkanDevice* vkdev = nullptr;
+        ncnn::VkAllocator* alloc = nullptr;
+        DitBlockNet net;
+        bool active = false;
+
+        ~VramStagingSlot()
+        {
+            net = DitBlockNet();
+            if (vkdev != nullptr && alloc != nullptr)
+                vkdev->reclaim_blob_allocator(alloc);
+        }
+    } staging_slot;
+
+    if (vk_ctx.vkdev != nullptr && actual_host > 0)
+    {
+        staging_slot.vkdev = vk_ctx.vkdev;
+        staging_slot.alloc = vk_ctx.vkdev->acquire_blob_allocator();
+        DitBlockWeights init_lw;
+        std::string st_err;
+        if (staging_slot.alloc != nullptr
+            && load_layer_weights(st_err, store, actual_vram, init_lw)
+            && staging_slot.net.load(st_err, vk_ctx.vkdev, use_bf16, &vk_ctx, init_lw, false, staging_slot.alloc))
+        {
+            staging_slot.active = true;
+            std::fprintf(stdout, "DiT VRAM staging: enabled (1x Device-Local slot, Layer-Major CFG)\n");
+            std::fflush(stdout);
+        }
+    }
+#endif
+
+    const std::unordered_set<int> uncond_skip_set = { 22 };
     const auto& timesteps = scheduler.timesteps();
     const auto& sigmas = scheduler.sigmas();
     for (size_t step_idx = 0; step_idx < timesteps.size(); ++step_idx)
@@ -1398,27 +1893,202 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
         DitTierProfile* prof_ptr = (step_idx == 0) ? &step_profile : nullptr;
         const float t = timesteps[step_idx];
         ncnn::Mat pred_cond;
-        if (!forward_prepared(error, config, store, &vk_ctx, shared, cond_prep, &resident_nets, cache_ptr, latents, t,
-                {}, pred_cond, prof_ptr))
-            return false;
 
-        if (do_cfg)
+#if NCNN_VULKAN
+        if (vk_ctx.vkdev != nullptr && vk_ctx.blob_vkallocator != nullptr && vk_ctx.staging_vkallocator != nullptr)
         {
-            ncnn::Mat pred_uncond;
-            if (!forward_prepared(error, config, store, &vk_ctx, shared, uncond_prep, &resident_nets, cache_ptr, latents,
-                    t, uncond_skip_layers, pred_uncond, prof_ptr))
+            ncnn::Mat x_cond, mod_cond, x_uncond, mod_uncond;
+            std::vector<float> head_cond, head_uncond;
+            if (!prepare_dit_step_inputs(error, shared, cond_prep, latents, t, x_cond, mod_cond, head_cond))
+                return false;
+            if (do_cfg && !prepare_dit_step_inputs(error, shared, uncond_prep, latents, t, x_uncond, mod_uncond, head_uncond))
                 return false;
 
-            for (int c = 0; c < kVaeLatentChannels; ++c)
+            DitGpuStepState cond_gpu, uncond_gpu;
+            if (!cond_gpu.upload(error, vk_ctx.vkdev, &vk_ctx, use_bf16, x_cond, cond_prep.cos_all, cond_prep.sin_all, mod_cond))
+                return false;
+            if (do_cfg && !uncond_gpu.upload(error, vk_ctx.vkdev, &vk_ctx, use_bf16, x_uncond, uncond_prep.cos_all, uncond_prep.sin_all, mod_uncond))
+                return false;
+
+            ncnn::Option stage_opt;
+            stage_opt.use_vulkan_compute = true;
+            stage_opt.blob_vkallocator = staging_slot.alloc;
+            stage_opt.workspace_vkallocator = staging_slot.alloc;
+            stage_opt.staging_vkallocator = vk_ctx.staging_vkallocator;
+            stage_opt.use_bf16_storage = use_bf16;
+            stage_opt.use_bf16_packed = use_bf16;
+            stage_opt.use_fp16_packed = false;
+            stage_opt.use_fp16_storage = false;
+            stage_opt.use_fp16_arithmetic = false;
+            stage_opt.use_packing_layout = false;
+
+            for (int layer_idx = 0; layer_idx < kDitLayers; ++layer_idx)
             {
-                ncnn::Mat cond_ch = pred_cond.channel(c);
-                const ncnn::Mat uncond_ch = pred_uncond.channel(c);
-                for (int y = 0; y < latent_h; ++y)
+                const bool run_uncond = do_cfg && (uncond_skip_set.count(layer_idx) == 0);
+                if (layer_idx < placed_total && resident_nets[static_cast<size_t>(layer_idx)].is_loaded())
                 {
-                    float* cr = cond_ch.row(y);
-                    const float* ur = uncond_ch.row(y);
-                    for (int x = 0; x < latent_w; ++x)
-                        cr[x] = ur[x] + request.guidance_scale * (cr[x] - ur[x]);
+                    const bool is_host = resident_nets[static_cast<size_t>(layer_idx)].is_host_visible();
+                    const DitBlockNet* active_net = &resident_nets[static_cast<size_t>(layer_idx)];
+                    double stage_ms = 0.0;
+                    if (is_host && staging_slot.active)
+                    {
+                        const auto t_s0 = std::chrono::steady_clock::now();
+                        if (!staging_slot.net.stage_weights_from(
+                                resident_nets[static_cast<size_t>(layer_idx)], vk_ctx.vkdev, stage_opt))
+                        {
+                            error = "failed staging DiT layer weights to VRAM";
+                            return false;
+                        }
+                        stage_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_s0).count();
+                        active_net = &staging_slot.net;
+                    }
+
+                    const int forwards_in_layer = run_uncond ? 2 : 1;
+                    const double stage_share_ms = stage_ms / static_cast<double>(forwards_in_layer);
+
+                    const auto t_c0 = std::chrono::steady_clock::now();
+                    if (!cond_gpu.run_layer(error, vk_ctx.vkdev, *active_net, x_cond))
+                        return false;
+                    if (prof_ptr != nullptr)
+                    {
+                        const double ms = stage_share_ms + std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_c0).count();
+                        if (is_host)
+                        {
+                            prof_ptr->tier2_ms += ms;
+                            prof_ptr->tier2_count++;
+                        }
+                        else
+                        {
+                            prof_ptr->tier1_ms += ms;
+                            prof_ptr->tier1_count++;
+                        }
+                    }
+
+                    if (run_uncond)
+                    {
+                        const auto t_u0 = std::chrono::steady_clock::now();
+                        if (!uncond_gpu.run_layer(error, vk_ctx.vkdev, *active_net, x_uncond))
+                            return false;
+                        if (prof_ptr != nullptr)
+                        {
+                            const double ms = stage_share_ms + std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_u0).count();
+                            if (is_host)
+                            {
+                                prof_ptr->tier2_ms += ms;
+                                prof_ptr->tier2_count++;
+                            }
+                            else
+                            {
+                                prof_ptr->tier1_ms += ms;
+                                prof_ptr->tier1_count++;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    if (!cond_gpu.sync_to_cpu(error, vk_ctx.vkdev, x_cond))
+                        return false;
+                    if (run_uncond && !uncond_gpu.sync_to_cpu(error, vk_ctx.vkdev, x_uncond))
+                        return false;
+
+                    DitBlockWeights local_lw;
+                    const DitBlockWeights* lw_ptr = nullptr;
+                    if (cache_ptr != nullptr && static_cast<size_t>(layer_idx) < cache_ptr->size())
+                        lw_ptr = &(*cache_ptr)[static_cast<size_t>(layer_idx)];
+                    else
+                    {
+                        if (!load_layer_weights(error, store, layer_idx, local_lw))
+                            return false;
+                        lw_ptr = &local_lw;
+                    }
+
+                    const auto t_c0 = std::chrono::steady_clock::now();
+                    ncnn::Mat next_xc;
+                    if (!single_block_forward_with_ctx(error, vk_ctx.vkdev, use_bf16, &vk_ctx, *lw_ptr, x_cond,
+                            cond_prep.cos_all, cond_prep.sin_all, mod_cond, next_xc))
+                        return false;
+                    x_cond = std::move(next_xc);
+                    if (prof_ptr != nullptr)
+                    {
+                        prof_ptr->tier3_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_c0).count();
+                        prof_ptr->tier3_count++;
+                    }
+                    if (run_uncond)
+                    {
+                        const auto t_u0 = std::chrono::steady_clock::now();
+                        ncnn::Mat next_xu;
+                        if (!single_block_forward_with_ctx(error, vk_ctx.vkdev, use_bf16, &vk_ctx, *lw_ptr, x_uncond,
+                                uncond_prep.cos_all, uncond_prep.sin_all, mod_uncond, next_xu))
+                            return false;
+                        x_uncond = std::move(next_xu);
+                        if (prof_ptr != nullptr)
+                        {
+                            prof_ptr->tier3_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_u0).count();
+                            prof_ptr->tier3_count++;
+                        }
+                    }
+                }
+            }
+
+            if (!cond_gpu.sync_to_cpu(error, vk_ctx.vkdev, x_cond))
+                return false;
+            if (!finalize_dit_velocity(error, shared, x_cond, head_cond, latent_w, latent_h, pred_cond))
+                return false;
+
+            if (do_cfg)
+            {
+                if (!uncond_gpu.sync_to_cpu(error, vk_ctx.vkdev, x_uncond))
+                    return false;
+                ncnn::Mat pred_uncond;
+                if (!finalize_dit_velocity(error, shared, x_uncond, head_uncond, latent_w, latent_h, pred_uncond))
+                    return false;
+
+                for (int c = 0; c < kVaeLatentChannels; ++c)
+                {
+                    ncnn::Mat cond_ch = pred_cond.channel(c);
+                    const ncnn::Mat uncond_ch = pred_uncond.channel(c);
+                    for (int y = 0; y < latent_h; ++y)
+                    {
+                        float* cr = cond_ch.row(y);
+                        const float* ur = uncond_ch.row(y);
+                        for (int x = 0; x < latent_w; ++x)
+                            cr[x] = ur[x] + request.guidance_scale * (cr[x] - ur[x]);
+                    }
+                }
+            }
+        }
+        else
+#endif
+        {
+            const std::vector<int> uncond_skip_layers = { 22 };
+            if (!forward_prepared(error, config, store, &vk_ctx, shared, cond_prep, &resident_nets, cache_ptr, latents,
+                    t, {}, pred_cond, prof_ptr))
+                return false;
+
+            if (do_cfg)
+            {
+                ncnn::Mat pred_uncond;
+                if (!forward_prepared(error, config, store, &vk_ctx, shared, uncond_prep, &resident_nets, cache_ptr,
+                        latents, t, uncond_skip_layers, pred_uncond, prof_ptr))
+                    return false;
+
+                for (int c = 0; c < kVaeLatentChannels; ++c)
+                {
+                    ncnn::Mat cond_ch = pred_cond.channel(c);
+                    const ncnn::Mat uncond_ch = pred_uncond.channel(c);
+                    for (int y = 0; y < latent_h; ++y)
+                    {
+                        float* cr = cond_ch.row(y);
+                        const float* ur = uncond_ch.row(y);
+                        for (int x = 0; x < latent_w; ++x)
+                            cr[x] = ur[x] + request.guidance_scale * (cr[x] - ur[x]);
+                    }
                 }
             }
         }
