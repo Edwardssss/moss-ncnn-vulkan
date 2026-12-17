@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vae.h"
 
+#include "runtime.h"
 #include "safetensors.h"
 #include "vae_tiles.h"
 
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <set>
 #include <sstream>
@@ -478,16 +480,24 @@ bool decode_image(std::string& error, const RuntimeConfig& config, const ncnn::M
     if (!build_flux2_decoder(error, st, vkdev, net))
         return false;
 
-    constexpr int kTileLatents = 32;
-    constexpr int kTileOverlap = 4;
+    constexpr int kTileOverlap = 8;
     constexpr int kScale = 16;
+    int tile_latents = 32;
+    {
+        std::string mem_err;
+        const MemorySnapshot mem = query_memory(mem_err, vkdev);
+        if (vkdev != nullptr && mem.vram_available >= 3500ULL * 1024ULL * 1024ULL)
+            tile_latents = 48;
+    }
 
-    const std::vector<TileRect> tiles = plan_vae_tiles(latents.w, latents.h, kTileLatents, kTileOverlap);
+    const std::vector<TileRect> tiles = plan_vae_tiles(latents.w, latents.h, tile_latents, kTileOverlap);
     if (tiles.empty())
     {
         error = "failed to plan VAE tiles";
         return false;
     }
+    std::fprintf(stdout, "VAE tile plan: tile=%d overlap=%d (%zu tiles)\n", tile_latents, kTileOverlap, tiles.size());
+    std::fflush(stdout);
 
     if (tiles.size() == 1)
     {
