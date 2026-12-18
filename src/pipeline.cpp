@@ -69,10 +69,20 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
     {
         const auto t0 = std::chrono::steady_clock::now();
         TextEncoder encoder;
-        if (!encoder.encode(error, config, cond_ids, cond_embeddings))
-            return false;
-        if (!uncond_ids.empty() && !encoder.encode(error, config, uncond_ids, uncond_embeddings))
-            return false;
+        if (!uncond_ids.empty())
+        {
+            std::vector<ncnn::Mat> batch_embeddings;
+            if (!encoder.encode_batch(error, config, { cond_ids, uncond_ids }, batch_embeddings)
+                || batch_embeddings.size() != 2)
+                return false;
+            cond_embeddings = std::move(batch_embeddings[0]);
+            uncond_embeddings = std::move(batch_embeddings[1]);
+        }
+        else
+        {
+            if (!encoder.encode(error, config, cond_ids, cond_embeddings))
+                return false;
+        }
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stdout, "Stage 1 (Text Encoder) completed in %.2fs (PeakRAM=%.2f GiB)\n",
             sec, static_cast<double>(process_peak_ram()) / (1024.0 * 1024.0 * 1024.0));

@@ -267,6 +267,45 @@ public:
         return true;
     }
 
+    bool load_mat_bf16(std::string& error, const std::string& name, const std::vector<int>& shape, ncnn::Mat& out)
+    {
+        if (shape.size() != 2)
+        {
+            error = "load_mat_bf16 requires rank-2 tensor: " + name;
+            return false;
+        }
+        const SafeTensors* reader = nullptr;
+        const SafeTensor* st = open_tensor(error, name, shape, reader);
+        if (!st)
+            return false;
+
+        out.create(shape[1], shape[0], static_cast<size_t>(2u), 1);
+        if (out.empty())
+        {
+            error = "failed to allocate bf16 tensor " + name;
+            return false;
+        }
+        if (st->type == SafeTensor::BF16)
+        {
+            if (!reader->read_bf16(*st, 0, static_cast<size_t>(st->elements), static_cast<uint16_t*>(out.data)))
+            {
+                error = "failed to read bf16 tensor " + name;
+                return false;
+            }
+            return true;
+        }
+        std::vector<float> tmp(static_cast<size_t>(st->elements));
+        if (!reader->read(*st, 0, static_cast<size_t>(st->elements), tmp.data()))
+        {
+            error = "failed to read float tensor for bf16: " + name;
+            return false;
+        }
+        uint16_t* dst = static_cast<uint16_t*>(out.data);
+        for (size_t i = 0; i < tmp.size(); ++i)
+            dst[i] = ncnn::float32_to_bfloat16(tmp[i]);
+        return true;
+    }
+
     void reset()
     {
         active_.reset();
@@ -336,7 +375,9 @@ struct VulkanSession
         vk_opt.use_fp16_packed = false;
         vk_opt.use_fp16_storage = false;
         vk_opt.use_fp16_arithmetic = false;
-        vk_opt.use_bf16_storage = false;
+        vk_opt.use_bf16_storage = true;
+        vk_opt.use_bf16_packed = true;
+        vk_opt.use_cooperative_matrix = true;
         vk_opt.use_packing_layout = false;
         vk_opt.use_local_pool_allocator = false;
         vk_opt.pipeline_cache = pipeline_cache.get();
@@ -404,32 +445,57 @@ bool gemm_cpu(std::string& error, const ncnn::Mat& a, const ncnn::Mat& b, const 
     return true;
 }
 
-bool linear_forward(std::string& error, const ncnn::Mat& x, const ncnn::Mat& weight, const ncnn::Option& cpu_opt,
+bool linear_forward_batch(std::string& error, const std::vector<ncnn::Mat>& xs, const ncnn::Mat& weight_bf16,
+    const ncnn::Option& cpu_opt,
 #if NCNN_VULKAN
     const VulkanSession& vk_session,
 #endif
-    ncnn::Mat& out)
+    std::vector<ncnn::Mat>& outs)
 {
+    outs.resize(xs.size());
 #if NCNN_VULKAN
     if (vk_session.vkdev && vk_session.gemm_ready && vk_session.gemm)
     {
         ncnn::VkCompute cmd(vk_session.vkdev);
-        ncnn::VkMat x_gpu;
         ncnn::VkMat w_gpu;
-        cmd.record_upload(x, x_gpu, vk_session.vk_opt);
-        cmd.record_upload(weight, w_gpu, vk_session.vk_opt);
+        cmd.record_upload(weight_bf16, w_gpu, vk_session.vk_opt);
 
-        std::vector<ncnn::VkMat> bottoms = { x_gpu, w_gpu };
-        std::vector<ncnn::VkMat> tops(1);
-        if (vk_session.gemm->forward(bottoms, tops, cmd, vk_session.vk_opt) == 0)
+        bool ok = true;
+        for (size_t b = 0; b < xs.size(); ++b)
         {
-            cmd.record_download(tops[0], out, vk_session.vk_opt);
-            if (cmd.submit_and_wait() == 0)
-                return true;
+            ncnn::VkMat x_gpu;
+            cmd.record_upload(xs[b], x_gpu, vk_session.vk_opt);
+            std::vector<ncnn::VkMat> bottoms = { x_gpu, w_gpu };
+            std::vector<ncnn::VkMat> tops(1);
+            if (vk_session.gemm->forward(bottoms, tops, cmd, vk_session.vk_opt) != 0)
+            {
+                ok = false;
+                break;
+            }
+            cmd.record_download(tops[0], outs[b], vk_session.vk_opt);
         }
+        if (ok && cmd.submit_and_wait() == 0)
+            return true;
     }
 #endif
-    return gemm_cpu(error, x, weight, cpu_opt, out);
+    ncnn::Mat weight_f32(weight_bf16.w, weight_bf16.h, sizeof(float));
+    if (weight_f32.empty())
+    {
+        error = "failed to allocate CPU fallback weight";
+        return false;
+    }
+    const uint16_t* src = static_cast<const uint16_t*>(weight_bf16.data);
+    float* dst = static_cast<float*>(weight_f32.data);
+    const size_t total = static_cast<size_t>(weight_bf16.w) * static_cast<size_t>(weight_bf16.h);
+    for (size_t i = 0; i < total; ++i)
+        dst[i] = ncnn::bfloat16_to_float32(src[i]);
+
+    for (size_t b = 0; b < xs.size(); ++b)
+    {
+        if (!gemm_cpu(error, xs[b], weight_f32, cpu_opt, outs[b]))
+            return false;
+    }
+    return true;
 }
 
 void residual_add(ncnn::Mat& dst, const ncnn::Mat& src)
@@ -571,19 +637,38 @@ bool gqa_causal_sdpa_gated(std::string& error, const ncnn::Mat& q, const ncnn::M
 bool TextEncoder::encode(std::string& error, const RuntimeConfig& config, const std::vector<int32_t>& token_ids,
     ncnn::Mat& embeddings)
 {
-    if (token_ids.empty() || static_cast<int>(token_ids.size()) > kTextEncoderMaxTokens)
+    std::vector<ncnn::Mat> batch_out;
+    if (!encode_batch(error, config, { token_ids }, batch_out) || batch_out.empty())
+        return false;
+    embeddings = std::move(batch_out[0]);
+    return true;
+}
+
+bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
+    const std::vector<std::vector<int32_t>>& token_id_batches, std::vector<ncnn::Mat>& embeddings_out)
+{
+    if (token_id_batches.empty())
     {
-        error = "token_ids length must be in [1, 4000]";
+        error = "token_id_batches must not be empty";
         return false;
     }
 
-    const int seq_len = static_cast<int>(token_ids.size());
-    for (int t = 0; t < seq_len; t++)
+    const size_t batch_size = token_id_batches.size();
+    for (size_t b = 0; b < batch_size; ++b)
     {
-        if (token_ids[t] < 0 || token_ids[t] >= kVocabSize)
+        const auto& ids = token_id_batches[b];
+        if (ids.empty() || static_cast<int>(ids.size()) > kTextEncoderMaxTokens)
         {
-            error = "token_id out of range [0, 248320)";
+            error = "token_ids length must be in [1, 4000]";
             return false;
+        }
+        for (size_t t = 0; t < ids.size(); ++t)
+        {
+            if (ids[t] < 0 || ids[t] >= kVocabSize)
+            {
+                error = "token_id out of range [0, 248320)";
+                return false;
+            }
         }
     }
 
@@ -591,13 +676,7 @@ bool TextEncoder::encode(std::string& error, const RuntimeConfig& config, const 
     if (!reader.init(error, config.model + "/text_encoder"))
         return false;
 
-    ncnn::Mat hidden(kHiddenSize, seq_len, sizeof(float));
-    if (hidden.empty())
-    {
-        error = "failed to allocate text encoder hidden states";
-        return false;
-    }
-
+    std::vector<ncnn::Mat> hiddens(batch_size);
     {
         const SafeTensors* st_reader = nullptr;
         const SafeTensor* embed_st = reader.open_tensor(error, "language_model.embed_tokens.weight",
@@ -605,13 +684,24 @@ bool TextEncoder::encode(std::string& error, const RuntimeConfig& config, const 
         if (!embed_st)
             return false;
 
-        for (int t = 0; t < seq_len; t++)
+        for (size_t b = 0; b < batch_size; ++b)
         {
-            const uint64_t row_offset = static_cast<uint64_t>(token_ids[t]) * static_cast<uint64_t>(kHiddenSize);
-            if (!st_reader->read(*embed_st, row_offset, kHiddenSize, hidden.row(t)))
+            const auto& ids = token_id_batches[b];
+            const int seq_len = static_cast<int>(ids.size());
+            hiddens[b].create(kHiddenSize, seq_len, sizeof(float));
+            if (hiddens[b].empty())
             {
-                error = "failed to read embed_tokens row";
+                error = "failed to allocate text encoder hidden states";
                 return false;
+            }
+            for (int t = 0; t < seq_len; ++t)
+            {
+                const uint64_t row_offset = static_cast<uint64_t>(ids[t]) * static_cast<uint64_t>(kHiddenSize);
+                if (!st_reader->read(*embed_st, row_offset, kHiddenSize, hiddens[b].row(t)))
+                {
+                    error = "failed to read embed_tokens row";
+                    return false;
+                }
             }
         }
     }
@@ -623,12 +713,14 @@ bool TextEncoder::encode(std::string& error, const RuntimeConfig& config, const 
 #if NCNN_VULKAN
     VulkanSession vk_session;
     vk_session.try_init(config.gpu);
-    auto run_linear = [&](const ncnn::Mat& x, const ncnn::Mat& w, ncnn::Mat& y) {
-        return linear_forward(error, x, w, cpu_opt, vk_session, y);
+    auto run_linear_batch = [&](const std::vector<ncnn::Mat>& xs, const ncnn::Mat& w_bf16,
+                                std::vector<ncnn::Mat>& ys) {
+        return linear_forward_batch(error, xs, w_bf16, cpu_opt, vk_session, ys);
     };
 #else
-    auto run_linear = [&](const ncnn::Mat& x, const ncnn::Mat& w, ncnn::Mat& y) {
-        return linear_forward(error, x, w, cpu_opt, y);
+    auto run_linear_batch = [&](const std::vector<ncnn::Mat>& xs, const ncnn::Mat& w_bf16,
+                                std::vector<ncnn::Mat>& ys) {
+        return linear_forward_batch(error, xs, w_bf16, cpu_opt, ys);
     };
 #endif
 
@@ -643,53 +735,57 @@ bool TextEncoder::encode(std::string& error, const RuntimeConfig& config, const 
         const std::string prefix = "language_model.layers." + std::to_string(layer);
 
         // Input RMSNorm
-        ncnn::Mat norm_x;
+        std::vector<ncnn::Mat> norm_xs(batch_size);
         {
             ncnn::Mat in_ln_w;
             if (!reader.load_mat(error, prefix + ".input_layernorm.weight", { kHiddenSize }, in_ln_w))
                 return false;
-            if (!rms_norm_forward(error, hidden, in_ln_w, kRmsNormEps, true, norm_x))
-                return false;
+            for (size_t b = 0; b < batch_size; ++b)
+            {
+                if (!rms_norm_forward(error, hiddens[b], in_ln_w, kRmsNormEps, true, norm_xs[b]))
+                    return false;
+            }
         }
 
         if ((layer % 4) != 3)
         {
             // Linear Attention: Gated DeltaNet
-            ncnn::Mat qkv;
-            ncnn::Mat z;
-            ncnn::Mat a;
-            ncnn::Mat b;
+            std::vector<ncnn::Mat> qkvs, zs, as, bs;
             {
                 ncnn::Mat w_qkv;
-                if (!reader.load_mat(error, prefix + ".linear_attn.in_proj_qkv.weight", { qkv_dim, kHiddenSize }, w_qkv))
+                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_qkv.weight",
+                        { qkv_dim, kHiddenSize }, w_qkv))
                     return false;
-                if (!run_linear(norm_x, w_qkv, qkv))
+                if (!run_linear_batch(norm_xs, w_qkv, qkvs))
                     return false;
             }
             {
                 ncnn::Mat w_z;
-                if (!reader.load_mat(error, prefix + ".linear_attn.in_proj_z.weight", { v_dim, kHiddenSize }, w_z))
+                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_z.weight",
+                        { v_dim, kHiddenSize }, w_z))
                     return false;
-                if (!run_linear(norm_x, w_z, z))
+                if (!run_linear_batch(norm_xs, w_z, zs))
                     return false;
             }
             {
                 ncnn::Mat w_a;
-                if (!reader.load_mat(error, prefix + ".linear_attn.in_proj_a.weight", { kDeltaNetVHeads, kHiddenSize }, w_a))
+                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_a.weight",
+                        { kDeltaNetVHeads, kHiddenSize }, w_a))
                     return false;
-                if (!run_linear(norm_x, w_a, a))
+                if (!run_linear_batch(norm_xs, w_a, as))
                     return false;
             }
             {
                 ncnn::Mat w_b;
-                if (!reader.load_mat(error, prefix + ".linear_attn.in_proj_b.weight", { kDeltaNetVHeads, kHiddenSize }, w_b))
+                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_b.weight",
+                        { kDeltaNetVHeads, kHiddenSize }, w_b))
                     return false;
-                if (!run_linear(norm_x, w_b, b))
+                if (!run_linear_batch(norm_xs, w_b, bs))
                     return false;
             }
-            norm_x.release();
+            norm_xs.clear();
 
-            ncnn::Mat gdn_out;
+            std::vector<ncnn::Mat> gdn_outs(batch_size);
             {
                 const SafeTensors* st_reader = nullptr;
                 const SafeTensor* conv_st = reader.open_tensor(error, prefix + ".linear_attn.conv1d.weight",
@@ -715,147 +811,166 @@ bool TextEncoder::encode(std::string& error, const RuntimeConfig& config, const 
                     return false;
                 }
 
-                if (!gated_deltanet_forward(error, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w,
-                        kDeltaNetQkHeads, kDeltaNetVHeads, kDeltaNetHeadDim, 4, kRmsNormEps, gdn_out))
+                for (size_t b = 0; b < batch_size; ++b)
                 {
-                    return false;
+                    if (!gated_deltanet_forward(error, qkvs[b], zs[b], as[b], bs[b], conv_w, a_log, dt_bias, norm_w,
+                            kDeltaNetQkHeads, kDeltaNetVHeads, kDeltaNetHeadDim, 4, kRmsNormEps, gdn_outs[b]))
+                        return false;
                 }
             }
 
-            ncnn::Mat proj_out;
+            std::vector<ncnn::Mat> proj_outs;
             {
                 ncnn::Mat w_out;
-                if (!reader.load_mat(error, prefix + ".linear_attn.out_proj.weight", { kHiddenSize, v_dim }, w_out))
+                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.out_proj.weight",
+                        { kHiddenSize, v_dim }, w_out))
                     return false;
-                if (!run_linear(gdn_out, w_out, proj_out))
+                if (!run_linear_batch(gdn_outs, w_out, proj_outs))
                     return false;
             }
-            residual_add(hidden, proj_out);
+            for (size_t b = 0; b < batch_size; ++b)
+                residual_add(hiddens[b], proj_outs[b]);
         }
         else
         {
             // Full Attention: Gated GQA with partial RoPE + QK norm
-            ncnn::Mat qg;
-            ncnn::Mat k;
-            ncnn::Mat v;
+            std::vector<ncnn::Mat> qgs, ks, vs;
             {
                 ncnn::Mat w_q;
-                if (!reader.load_mat(error, prefix + ".self_attn.q_proj.weight", { 2 * full_q_dim, kHiddenSize }, w_q))
+                if (!reader.load_mat_bf16(error, prefix + ".self_attn.q_proj.weight",
+                        { 2 * full_q_dim, kHiddenSize }, w_q))
                     return false;
-                if (!run_linear(norm_x, w_q, qg))
+                if (!run_linear_batch(norm_xs, w_q, qgs))
                     return false;
             }
             {
                 ncnn::Mat w_k;
-                if (!reader.load_mat(error, prefix + ".self_attn.k_proj.weight", { full_kv_dim, kHiddenSize }, w_k))
+                if (!reader.load_mat_bf16(error, prefix + ".self_attn.k_proj.weight",
+                        { full_kv_dim, kHiddenSize }, w_k))
                     return false;
-                if (!run_linear(norm_x, w_k, k))
+                if (!run_linear_batch(norm_xs, w_k, ks))
                     return false;
             }
             {
                 ncnn::Mat w_v;
-                if (!reader.load_mat(error, prefix + ".self_attn.v_proj.weight", { full_kv_dim, kHiddenSize }, w_v))
+                if (!reader.load_mat_bf16(error, prefix + ".self_attn.v_proj.weight",
+                        { full_kv_dim, kHiddenSize }, w_v))
                     return false;
-                if (!run_linear(norm_x, w_v, v))
+                if (!run_linear_batch(norm_xs, w_v, vs))
                     return false;
             }
-            norm_x.release();
+            norm_xs.clear();
 
-            ncnn::Mat q(full_q_dim, seq_len, sizeof(float));
-            ncnn::Mat gate(full_q_dim, seq_len, sizeof(float));
-            if (q.empty() || gate.empty())
+            ncnn::Mat q_norm_w;
+            ncnn::Mat k_norm_w;
+            if (!reader.load_mat(error, prefix + ".self_attn.q_norm.weight", { kFullAttnHeadDim }, q_norm_w)
+                || !reader.load_mat(error, prefix + ".self_attn.k_norm.weight", { kFullAttnHeadDim }, k_norm_w))
             {
-                error = "failed to allocate q and gate";
                 return false;
             }
-            for (int t = 0; t < seq_len; t++)
-            {
-                const float* src = qg.row(t);
-                float* q_dst = q.row(t);
-                float* g_dst = gate.row(t);
-                for (int h = 0; h < kFullAttnQHeads; h++)
-                {
-                    const float* head_src = src + h * (2 * kFullAttnHeadDim);
-                    std::copy(head_src, head_src + kFullAttnHeadDim, q_dst + h * kFullAttnHeadDim);
-                    std::copy(head_src + kFullAttnHeadDim, head_src + 2 * kFullAttnHeadDim,
-                        g_dst + h * kFullAttnHeadDim);
-                }
-            }
-            qg.release();
 
+            std::vector<ncnn::Mat> attn_outs(batch_size);
+            for (size_t b = 0; b < batch_size; ++b)
             {
-                ncnn::Mat q_norm_w;
-                ncnn::Mat k_norm_w;
-                if (!reader.load_mat(error, prefix + ".self_attn.q_norm.weight", { kFullAttnHeadDim }, q_norm_w)
-                    || !reader.load_mat(error, prefix + ".self_attn.k_norm.weight", { kFullAttnHeadDim }, k_norm_w))
+                const int seq_len = qgs[b].h;
+                ncnn::Mat q(full_q_dim, seq_len, sizeof(float));
+                ncnn::Mat gate(full_q_dim, seq_len, sizeof(float));
+                if (q.empty() || gate.empty())
                 {
+                    error = "failed to allocate q and gate";
                     return false;
                 }
+                for (int t = 0; t < seq_len; t++)
+                {
+                    const float* src = qgs[b].row(t);
+                    float* q_dst = q.row(t);
+                    float* g_dst = gate.row(t);
+                    for (int h = 0; h < kFullAttnQHeads; h++)
+                    {
+                        const float* head_src = src + h * (2 * kFullAttnHeadDim);
+                        std::copy(head_src, head_src + kFullAttnHeadDim, q_dst + h * kFullAttnHeadDim);
+                        std::copy(head_src + kFullAttnHeadDim, head_src + 2 * kFullAttnHeadDim,
+                            g_dst + h * kFullAttnHeadDim);
+                    }
+                }
+                qgs[b].release();
+
                 apply_head_rms_norm(q, kFullAttnQHeads, kFullAttnHeadDim, q_norm_w, kRmsNormEps);
-                apply_head_rms_norm(k, kFullAttnKvHeads, kFullAttnHeadDim, k_norm_w, kRmsNormEps);
+                apply_head_rms_norm(ks[b], kFullAttnKvHeads, kFullAttnHeadDim, k_norm_w, kRmsNormEps);
+                apply_partial_rope(q, ks[b], kFullAttnQHeads, kFullAttnKvHeads, kFullAttnHeadDim, kFullAttnRotaryDim,
+                    kRopeTheta);
+
+                if (!gqa_causal_sdpa_gated(error, q, ks[b], vs[b], gate, kFullAttnQHeads, kFullAttnKvHeads,
+                        kFullAttnHeadDim, attn_outs[b]))
+                    return false;
             }
 
-            apply_partial_rope(q, k, kFullAttnQHeads, kFullAttnKvHeads, kFullAttnHeadDim, kFullAttnRotaryDim, kRopeTheta);
-
-            ncnn::Mat attn_out;
-            if (!gqa_causal_sdpa_gated(error, q, k, v, gate, kFullAttnQHeads, kFullAttnKvHeads, kFullAttnHeadDim, attn_out))
-                return false;
-
-            ncnn::Mat proj_out;
+            std::vector<ncnn::Mat> proj_outs;
             {
                 ncnn::Mat w_o;
-                if (!reader.load_mat(error, prefix + ".self_attn.o_proj.weight", { kHiddenSize, full_q_dim }, w_o))
+                if (!reader.load_mat_bf16(error, prefix + ".self_attn.o_proj.weight",
+                        { kHiddenSize, full_q_dim }, w_o))
                     return false;
-                if (!run_linear(attn_out, w_o, proj_out))
+                if (!run_linear_batch(attn_outs, w_o, proj_outs))
                     return false;
             }
-            residual_add(hidden, proj_out);
+            for (size_t b = 0; b < batch_size; ++b)
+                residual_add(hiddens[b], proj_outs[b]);
         }
 
         // Post-attention RMSNorm + SwiGLU MLP
-        ncnn::Mat mlp_in;
+        std::vector<ncnn::Mat> mlp_ins(batch_size);
         {
             ncnn::Mat post_ln_w;
             if (!reader.load_mat(error, prefix + ".post_attention_layernorm.weight", { kHiddenSize }, post_ln_w))
                 return false;
-            if (!rms_norm_forward(error, hidden, post_ln_w, kRmsNormEps, true, mlp_in))
-                return false;
+            for (size_t b = 0; b < batch_size; ++b)
+            {
+                if (!rms_norm_forward(error, hiddens[b], post_ln_w, kRmsNormEps, true, mlp_ins[b]))
+                    return false;
+            }
         }
 
-        ncnn::Mat mlp_gate;
-        ncnn::Mat mlp_up;
+        std::vector<ncnn::Mat> mlp_gates, mlp_ups;
         {
             ncnn::Mat w_gate;
-            if (!reader.load_mat(error, prefix + ".mlp.gate_proj.weight", { kIntermediateSize, kHiddenSize }, w_gate))
+            if (!reader.load_mat_bf16(error, prefix + ".mlp.gate_proj.weight",
+                    { kIntermediateSize, kHiddenSize }, w_gate))
                 return false;
-            if (!run_linear(mlp_in, w_gate, mlp_gate))
+            if (!run_linear_batch(mlp_ins, w_gate, mlp_gates))
                 return false;
         }
         {
             ncnn::Mat w_up;
-            if (!reader.load_mat(error, prefix + ".mlp.up_proj.weight", { kIntermediateSize, kHiddenSize }, w_up))
+            if (!reader.load_mat_bf16(error, prefix + ".mlp.up_proj.weight",
+                    { kIntermediateSize, kHiddenSize }, w_up))
                 return false;
-            if (!run_linear(mlp_in, w_up, mlp_up))
+            if (!run_linear_batch(mlp_ins, w_up, mlp_ups))
                 return false;
         }
-        mlp_in.release();
+        mlp_ins.clear();
 
-        const int mlp_elems = mlp_gate.w * mlp_gate.h;
-        float* g_ptr = mlp_gate;
-        const float* u_ptr = mlp_up;
-        for (int idx = 0; idx < mlp_elems; idx++)
-            g_ptr[idx] = silu_f32(g_ptr[idx]) * u_ptr[idx];
-        mlp_up.release();
+        for (size_t b = 0; b < batch_size; ++b)
+        {
+            const int mlp_elems = mlp_gates[b].w * mlp_gates[b].h;
+            float* g_ptr = mlp_gates[b];
+            const float* u_ptr = mlp_ups[b];
+            for (int idx = 0; idx < mlp_elems; idx++)
+                g_ptr[idx] = silu_f32(g_ptr[idx]) * u_ptr[idx];
+            mlp_ups[b].release();
+        }
 
-        ncnn::Mat mlp_down;
+        std::vector<ncnn::Mat> mlp_downs;
         {
             ncnn::Mat w_down;
-            if (!reader.load_mat(error, prefix + ".mlp.down_proj.weight", { kHiddenSize, kIntermediateSize }, w_down))
+            if (!reader.load_mat_bf16(error, prefix + ".mlp.down_proj.weight",
+                    { kHiddenSize, kIntermediateSize }, w_down))
                 return false;
-            if (!run_linear(mlp_gate, w_down, mlp_down))
+            if (!run_linear_batch(mlp_gates, w_down, mlp_downs))
                 return false;
         }
-        residual_add(hidden, mlp_down);
+        for (size_t b = 0; b < batch_size; ++b)
+            residual_add(hiddens[b], mlp_downs[b]);
     }
 
     // Final RMSNorm
@@ -865,6 +980,12 @@ bool TextEncoder::encode(std::string& error, const RuntimeConfig& config, const 
 
     reader.reset();
 
-    return rms_norm_forward(error, hidden, final_norm_w, kRmsNormEps, true, embeddings);
+    embeddings_out.resize(batch_size);
+    for (size_t b = 0; b < batch_size; ++b)
+    {
+        if (!rms_norm_forward(error, hiddens[b], final_norm_w, kRmsNormEps, true, embeddings_out[b]))
+            return false;
+    }
+    return true;
 }
 }
