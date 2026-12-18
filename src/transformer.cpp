@@ -423,7 +423,7 @@ std::string build_single_block_param()
 {
     std::ostringstream p;
     p << "7767517\n"
-      << "29 35\n"
+      << "28 34\n"
       << "Input x 0 1 x\n"
       << "Input cos 0 1 cos\n"
       << "Input sin 0 1 sin\n"
@@ -449,8 +449,7 @@ std::string build_single_block_param()
       << "MossGatedResidual res_a 3 1 x_res o_out gate_a x_mid\n"
       << "Split sp_xm 1 2 x_mid xm_res xm_norm\n"
       << "MossAdaRMSNorm norm2 3 1 xm_norm scale_f1 shift_f y_f 0=" << kDitHiddenSize << " 1=1e-6\n"
-      << "Gemm ffn_up_gate 1 1 y_f ffn_ug 3=1 5=1 8=" << (2 * kDitFfnSize) << " 9=" << kDitHiddenSize << "\n"
-      << "MossSitu situ 1 1 ffn_ug situ_out 0=" << kDitFfnSize << "\n"
+      << "MossFusedFfnUpGate ffn_up_gate 1 1 y_f situ_out 0=" << kDitHiddenSize << " 1=" << kDitFfnSize << "\n"
       << "Gemm ffn_down 1 1 situ_out ffn_out 3=1 5=1 8=" << kDitHiddenSize << " 9=" << kDitFfnSize << "\n"
       << "MossGatedResidual res_f 3 1 xm_res ffn_out gate_f out\n";
     return p.str();
@@ -949,7 +948,7 @@ public:
                     cmd.record_clone(sg->B_data_bf16_fallback_gpu, dg->B_data_bf16_fallback_gpu, vram_opt);
                 }
             }
-            else if (sl->type == "MossAdaRMSNorm" || sl->type == "MossQKRopeNorm")
+            else if (sl->type == "MossAdaRMSNorm" || sl->type == "MossQKRopeNorm" || sl->type == "MossFusedFfnUpGate")
             {
                 if (!clone_dit_fused_layer_weights(sl, dl, cmd, vram_opt))
                     return false;

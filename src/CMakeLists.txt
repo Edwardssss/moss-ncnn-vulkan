@@ -40,6 +40,12 @@ math(EXPR _moss_off2 "${_moss_c0} + ${_moss_c1}")
 string(SUBSTRING "${_moss_attn_src}" ${_moss_off2} ${_moss_c2} moss_attention_cm_p2)
 configure_file(shader/moss_attention_shaders.h.in moss_attention_shaders.h @ONLY)
 
+set(_moss_ffn_shader "${CMAKE_CURRENT_SOURCE_DIR}/shader/moss_ffn_cm.comp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_moss_ffn_shader}")
+file(READ "${_moss_ffn_shader}" _moss_ffn_src)
+string(REPLACE "#version 450\n" "#version 450\n#define H3FFN_GATE 1\n" moss_ffn_cm_gate "${_moss_ffn_src}")
+configure_file(shader/moss_ffn_shaders.h.in moss_ffn_shaders.h @ONLY)
+
 target_include_directories(moss-ncnn-vulkan PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/ncnn/src/layer"

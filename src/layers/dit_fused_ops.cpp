@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "layers/dit_fused_ops.h"
 #include "moss_attention_shaders.h"
+#include "moss_ffn_shaders.h"
 
 #include <layer.h>
 #include <layer_type.h>
@@ -1091,6 +1092,350 @@ private:
     int threads_ = 0;
 #endif
 };
+
+// 7. MossFusedFfnUpGate: L2-swizzled Cooperative Matrix GEMM + SiTU epilogue for DiT FFN.
+// Falls back to Gemm + MossSitu when BF16 cooperative matrix is not active (e.g. FP32 mode).
+class MossFusedFfnUpGate : public ncnn::Layer
+{
+public:
+    MossFusedFfnUpGate()
+    {
+        one_blob_only = true;
+        support_inplace = false;
+        support_vulkan = true;
+        support_vulkan_packing = false;
+        support_vulkan_any_packing = false;
+    }
+
+    ~MossFusedFfnUpGate() override
+    {
+        delete gemm_fallback_;
+        delete situ_fallback_;
+        gemm_fallback_ = nullptr;
+        situ_fallback_ = nullptr;
+    }
+
+    int load_param(const ncnn::ParamDict& pd) override
+    {
+        in_dim_ = pd.get(0, 0);
+        ffn_dim_ = pd.get(1, 0);
+        return (in_dim_ > 0 && ffn_dim_ > 0 && (in_dim_ % 4) == 0 && (ffn_dim_ % 4) == 0) ? 0 : -1;
+    }
+
+    int load_model(const ncnn::ModelBin& mb) override
+    {
+        weight_raw_ = mb.load(in_dim_, 2 * ffn_dim_, 0);
+        return weight_raw_.empty() ? -100 : 0;
+    }
+
+    int forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const override
+    {
+        const int seq_len = bottom_blob.h;
+        top_blob.create(ffn_dim_, seq_len, static_cast<size_t>(4u), opt.blob_allocator);
+        if (top_blob.empty())
+            return -100;
+
+        const float* w = weight_raw_;
+        for (int r = 0; r < seq_len; ++r)
+        {
+            const float* xr = bottom_blob.row(r);
+            float* yr = top_blob.row(r);
+            for (int o = 0; o < ffn_dim_; ++o)
+            {
+                const float* wu = w + static_cast<size_t>(o) * in_dim_;
+                const float* wg = w + static_cast<size_t>(ffn_dim_ + o) * in_dim_;
+                double su = 0.0, sg = 0.0;
+                for (int i = 0; i < in_dim_; ++i)
+                {
+                    const double xv = static_cast<double>(xr[i]);
+                    su += xv * static_cast<double>(wu[i]);
+                    sg += xv * static_cast<double>(wg[i]);
+                }
+                const float h = static_cast<float>(su);
+                const float g = static_cast<float>(sg);
+                const float sig = 1.0f / (1.0f + std::exp(-g));
+                yr[o] = (4.0f * std::tanh(g * 0.25f) * sig) * (25.0f * std::tanh(h * 0.04f));
+            }
+        }
+        return 0;
+    }
+
+#if NCNN_VULKAN
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        pipeline_.reset();
+        weight_packed_.release();
+        if (gemm_fallback_ != nullptr)
+        {
+            gemm_fallback_->destroy_pipeline(opt);
+            delete gemm_fallback_;
+            gemm_fallback_ = nullptr;
+        }
+        if (situ_fallback_ != nullptr)
+        {
+            situ_fallback_->destroy_pipeline(opt);
+            delete situ_fallback_;
+            situ_fallback_ = nullptr;
+        }
+
+        const bool try_bf16_cm = (vkdev != nullptr && opt.use_bf16_storage && opt.use_cooperative_matrix
+            && vkdev->info.support_VK_KHR_cooperative_matrix()
+            && vkdev->info.queryShaderBfloat16Features().shaderBFloat16CooperativeMatrix
+            && vkdev->info.queryMaintenance4Features().maintenance4
+            && vkdev->info.queryVulkanMemoryModelFeatures().vulkanMemoryModel);
+
+        if (try_bf16_cm)
+        {
+            const auto& info = vkdev->info;
+            int cm_m = 0, cm_n = 0, cm_k = 0, cm_sg = 0;
+            info.get_optimal_cooperative_matrix_mnk(1024, ffn_dim_, in_dim_, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+                VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, cm_m, cm_n, cm_k, cm_sg);
+            if (cm_m > 0 && cm_n > 0 && cm_k > 0 && cm_sg > 0 && (cm_m % 4) == 0 && (cm_n % 4) == 0
+                && (cm_k % 4) == 0 && (in_dim_ % cm_k) == 0)
+            {
+                int sg_m = 2, sg_n = 2, sg_k = 2, wg_m = 2, wg_n = 2;
+                const auto& limits = info.physicalDeviceProperties().limits;
+                auto fits_limits = [&](int sm, int sn, int sk, int wm, int wn) {
+                    const uint32_t threads = static_cast<uint32_t>(cm_sg * wm * wn);
+                    if (threads > limits.maxComputeWorkGroupInvocations || threads > limits.maxComputeWorkGroupSize[0]
+                        || static_cast<uint32_t>(wm * wn) > info.max_compute_workgroup_subgroups())
+                        return false;
+                    const size_t block_nd4 = static_cast<size_t>(cm_n / 4) * sn * wn;
+                    const size_t block_k = static_cast<size_t>(cm_k) * sk;
+                    const size_t smem_a = static_cast<size_t>(wm) * sm * sk * cm_m * (cm_k / 4) * 8u;
+                    const size_t smem_b = info.prefer_shader_local_memory() ? (block_k * block_nd4 * 2u * 8u) : 0u;
+                    const size_t smem_o = static_cast<size_t>(wm * wn) * cm_m * (cm_n / 4) * 8u * 2u;
+                    return (smem_a + smem_b + smem_o) <= limits.maxComputeSharedMemorySize;
+                };
+                while (!fits_limits(sg_m, sg_n, sg_k, wg_m, wg_n))
+                {
+                    if (sg_k > 1)
+                        sg_k = 1;
+                    else if (wg_n > 1)
+                        wg_n = 1;
+                    else if (wg_m > 1)
+                        wg_m = 1;
+                    else if (sg_n > 1)
+                        sg_n = 1;
+                    else if (sg_m > 1)
+                        sg_m = 1;
+                    else
+                        break;
+                }
+                if (fits_limits(sg_m, sg_n, sg_k, wg_m, wg_n))
+                {
+                    const int bn = cm_n * sg_n * wg_n;
+                    const int padded_n = (ffn_dim_ + bn - 1) / bn * bn;
+                    weight_packed_.create(2 * padded_n * in_dim_, static_cast<size_t>(2u));
+                    if (!weight_packed_.empty())
+                    {
+                        const float* src = weight_raw_;
+                        uint16_t* dst = weight_packed_;
+                        for (int col = 0; col < padded_n; col += bn)
+                        {
+                            uint16_t* panel = dst + static_cast<size_t>(col) * in_dim_ * 2u;
+                            for (int kb = 0; kb < in_dim_; kb += cm_k)
+                            {
+                                for (int bank = 0; bank < 2; ++bank)
+                                {
+                                    for (int nb = 0; nb < bn; nb += cm_n)
+                                    {
+                                        for (int i = 0; i < cm_k; ++i)
+                                        {
+                                            for (int j = 0; j < cm_n; ++j)
+                                            {
+                                                const int out = col + nb + j;
+                                                uint16_t val = 0;
+                                                if (out < ffn_dim_)
+                                                    val = ncnn::float32_to_bfloat16(
+                                                        src[static_cast<size_t>(bank * ffn_dim_ + out) * in_dim_ + kb + i]);
+                                                *panel++ = val;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        static std::vector<uint32_t> spirv_cache[16];
+                        static std::map<std::pair<const ncnn::VulkanDevice*, int>, std::weak_ptr<ncnn::Pipeline>>
+                            pipe_cache;
+                        static std::mutex cache_mutex;
+
+                        const int key = spirv_cache_key(opt);
+                        std::lock_guard<std::mutex> lock(cache_mutex);
+                        const auto pipe_key = std::make_pair(vkdev, key);
+                        if (auto existing = pipe_cache[pipe_key].lock())
+                        {
+                            pipeline_ = existing;
+                            tile_m_ = cm_m * sg_m * wg_m;
+                            tile_n_ = bn;
+                            local_x_ = cm_sg * wg_m * wg_n;
+                            weight_raw_.release();
+                            return 0;
+                        }
+
+                        if (spirv_cache[key].empty())
+                        {
+                            if (ncnn::compile_spirv_module(kMossFfnCmGateShader, opt, spirv_cache[key]) != 0)
+                                spirv_cache[key].clear();
+                        }
+                        if (!spirv_cache[key].empty())
+                        {
+                            std::vector<ncnn::vk_specialization_type> specs(9);
+                            specs[0].i = cm_m;
+                            specs[1].i = cm_n;
+                            specs[2].i = cm_k;
+                            specs[3].i = cm_sg;
+                            specs[4].i = sg_m;
+                            specs[5].i = sg_n;
+                            specs[6].i = sg_k;
+                            specs[7].i = wg_m;
+                            specs[8].i = wg_n;
+
+                            auto pipe = std::make_shared<ncnn::Pipeline>(vkdev);
+                            pipe->set_subgroup_size(cm_sg);
+                            pipe->set_local_size_xyz(cm_sg * wg_m * wg_n, 1, 1);
+                            if (pipe->create(spirv_cache[key].data(), spirv_cache[key].size() * sizeof(uint32_t), specs) == 0)
+                            {
+                                pipe_cache[pipe_key] = pipe;
+                                pipeline_ = std::move(pipe);
+                                tile_m_ = cm_m * sg_m * wg_m;
+                                tile_n_ = bn;
+                                local_x_ = cm_sg * wg_m * wg_n;
+                                weight_raw_.release();
+                                return 0;
+                            }
+                        }
+                        weight_packed_.release();
+                    }
+                }
+            }
+        }
+
+        // Fallback: Gemm + MossSitu (for FP32 verification or non-BF16-CM GPUs)
+        gemm_fallback_ = (vkdev != nullptr) ? ncnn::create_layer_vulkan(ncnn::LayerType::Gemm)
+                                            : ncnn::create_layer(ncnn::LayerType::Gemm);
+        situ_fallback_ = new MossSitu();
+        if (gemm_fallback_ == nullptr || situ_fallback_ == nullptr)
+            return -1;
+        gemm_fallback_->vkdev = vkdev;
+        situ_fallback_->vkdev = vkdev;
+
+        ncnn::ParamDict gpd;
+        gpd.set(3, 1);
+        gpd.set(5, 1);
+        gpd.set(8, 2 * ffn_dim_);
+        gpd.set(9, in_dim_);
+        ncnn::ParamDict spd;
+        spd.set(0, ffn_dim_);
+        ncnn::Mat wb[1] = { weight_raw_ };
+        ncnn::ModelBinFromMatArray mb_gemm(wb);
+        ncnn::ModelBinFromMatArray mb_empty(nullptr);
+        if (gemm_fallback_->load_param(gpd) != 0 || gemm_fallback_->load_model(mb_gemm) != 0
+            || gemm_fallback_->create_pipeline(opt) != 0 || situ_fallback_->load_param(spd) != 0
+            || situ_fallback_->load_model(mb_empty) != 0 || situ_fallback_->create_pipeline(opt) != 0)
+            return -1;
+        return 0;
+    }
+
+    int destroy_pipeline(const ncnn::Option& opt) override
+    {
+        pipeline_.reset();
+        if (gemm_fallback_ != nullptr)
+        {
+            gemm_fallback_->destroy_pipeline(opt);
+            delete gemm_fallback_;
+            gemm_fallback_ = nullptr;
+        }
+        if (situ_fallback_ != nullptr)
+        {
+            situ_fallback_->destroy_pipeline(opt);
+            delete situ_fallback_;
+            situ_fallback_ = nullptr;
+        }
+        return 0;
+    }
+
+    int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override
+    {
+        if (pipeline_)
+        {
+            cmd.record_upload(weight_packed_, weight_gpu_, opt);
+            weight_packed_.release();
+            return 0;
+        }
+        if (gemm_fallback_ != nullptr)
+            return gemm_fallback_->upload_model(cmd, opt);
+        return 0;
+    }
+
+    int forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd,
+        const ncnn::Option& opt) const override
+    {
+        if (pipeline_)
+        {
+            const int seq_len = bottom_blob.h;
+            top_blob.create(ffn_dim_, seq_len, bottom_blob.elemsize, opt.blob_vkallocator);
+            if (top_blob.empty())
+                return -100;
+
+            std::vector<ncnn::VkMat> bindings(3);
+            bindings[0] = bottom_blob;
+            bindings[1] = weight_gpu_;
+            bindings[2] = top_blob;
+
+            std::vector<ncnn::vk_constant_type> constants(7);
+            constants[0].i = in_dim_;
+            constants[1].i = ffn_dim_;
+            constants[2].i = seq_len;
+            constants[3].i = 0;
+            constants[4].i = 0;
+            constants[5].i = 1;
+            constants[6].i = 1;
+
+            ncnn::VkMat dispatcher;
+            dispatcher.w = ((ffn_dim_ + tile_n_ - 1) / tile_n_) * local_x_;
+            dispatcher.h = (seq_len + tile_m_ - 1) / tile_m_;
+            dispatcher.c = 1;
+            cmd.record_pipeline(pipeline_.get(), bindings, constants, dispatcher);
+            return 0;
+        }
+
+        std::vector<ncnn::VkMat> g_in(1, bottom_blob);
+        std::vector<ncnn::VkMat> g_out(1);
+        if (gemm_fallback_->forward(g_in, g_out, cmd, opt) != 0)
+            return -1;
+        ncnn::VkMat g_unpacked = g_out[0];
+        if (g_unpacked.elempack != 1)
+        {
+            ncnn::VkMat tmp;
+            vkdev->convert_packing(g_unpacked, tmp, 1, cmd, opt);
+            g_unpacked = tmp;
+        }
+        return situ_fallback_->forward(g_unpacked, top_blob, cmd, opt);
+    }
+
+    const ncnn::VkMat& weight_gpu() const { return weight_gpu_; }
+    ncnn::VkMat& weight_gpu() { return weight_gpu_; }
+    bool is_fused_active() const { return pipeline_ != nullptr; }
+#endif // NCNN_VULKAN
+
+private:
+    int in_dim_ = 0;
+    int ffn_dim_ = 0;
+    ncnn::Mat weight_raw_;
+    ncnn::Mat weight_packed_;
+    ncnn::Layer* gemm_fallback_ = nullptr;
+    ncnn::Layer* situ_fallback_ = nullptr;
+#if NCNN_VULKAN
+    ncnn::VkMat weight_gpu_;
+    std::shared_ptr<ncnn::Pipeline> pipeline_;
+    int tile_m_ = 64;
+    int tile_n_ = 64;
+    int local_x_ = 128;
+#endif
+};
 } // namespace
 
 void register_dit_fused_layers(ncnn::Net& net)
@@ -1102,6 +1447,8 @@ void register_dit_fused_layers(ncnn::Net& net)
     net.register_custom_layer("MossVPermute", create_moss_v_permute);
     net.register_custom_layer("MossFlashAttention",
         [](void*) -> ncnn::Layer* { return new MossFlashAttention(); });
+    net.register_custom_layer("MossFusedFfnUpGate",
+        [](void*) -> ncnn::Layer* { return new MossFusedFfnUpGate(); });
 }
 
 #if NCNN_VULKAN
@@ -1125,6 +1472,18 @@ bool clone_dit_fused_layer_weights(const ncnn::Layer* src, ncnn::Layer* dst, ncn
         d->gamma_gpu().release();
         cmd.record_clone(s->gamma_gpu(), d->gamma_gpu(), opt);
         return true;
+    }
+    if (src->type == "MossFusedFfnUpGate")
+    {
+        const auto* s = static_cast<const MossFusedFfnUpGate*>(src);
+        auto* d = static_cast<MossFusedFfnUpGate*>(dst);
+        if (s->is_fused_active())
+        {
+            d->weight_gpu().release();
+            cmd.record_clone(s->weight_gpu(), d->weight_gpu(), opt);
+            return true;
+        }
+        return false;
     }
     return false;
 }

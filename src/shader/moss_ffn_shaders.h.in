@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#pragma once
+
+namespace moss
+{
+static const char* const kMossFfnCmGateShader = R"moss_glsl(@moss_ffn_cm_gate@)moss_glsl";
+} // namespace moss
