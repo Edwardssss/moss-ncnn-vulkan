@@ -11,9 +11,9 @@ Standalone C++ / Vulkan inference engine for [MOSS-Image](https://huggingface.co
 <td>
 
 - **Native Precision**: Unquantized **BF16** `Qwen3.5-9B` text encoder & 5B DiT, **FP32** `FLUX.2 VAE`
-- **Vendor-Agnostic Vulkan**: Works across NVIDIA, AMD, Intel, and Apple Silicon via `ncnn` Vulkan & `VK_KHR_cooperative_matrix`
-- **Portable Standalone Binary**: Single executable with no Python, PyTorch, or CUDA runtime required
-- **Adaptive VRAM Residency**: Automatically pins as many DiT blocks in VRAM as available memory allows and streams the rest
+- **Vendor-Agnostic Vulkan**: Works across NVIDIA, AMD, Intel, and Apple Silicon via `VK_KHR_cooperative_matrix`
+- **Fused Cooperative Kernels**: `MossFlashAttention` (cached-Q / prefetch-K), `MossFusedFfnUpGate` (`SiTU`), and fused QK-Norm/RoPE/AdaRMSNorm
+- **Lossless VRAM Staging**: Layer-Major CFG with 1-slot Device-Local VRAM DMA staging runs unquantized 2K in ~2.1 GiB VRAM
 
 </td>
 <td>
@@ -26,6 +26,16 @@ Standalone C++ / Vulkan inference engine for [MOSS-Image](https://huggingface.co
 </td>
 </tr>
 </table>
+
+## Benchmarks
+
+Measured locally on **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, 32 GB DDR4, Windows 10)** using unquantized BF16 DiT & Text Encoder weights (`--cfg 4.0`, `seed 42`):
+
+| Resolution | Configuration | Stage 1 (Text) | Stage 2 (DiT) | Stage 3 (VAE) | Total Time | Vulkan VRAM |
+|---|---|---:|---:|---:|---:|---:|
+| `512×512` (4 steps) | Fused DiT + Batched BF16 Text Encoder | `54.43s` | `111.76s` (`3.08–3.80s/step`) | `2.63s` | `168.82s` | `3,495 MiB` |
+| `2048×2048` (10 steps) | Initial Baseline (`InnerProduct`) | `126.71s` | `11,907.83s` (`~1,178s/step`) | `22.99s` | `12,058.96s` | `4,061 MiB` |
+| `2048×2048` (10 steps) | **Current (`MossFlashAttention` + `MossFusedFfnUpGate` + Staging)** | **`69.33s`** | **`861.94s` (`47.07s` step 1)** | **`8.03s`** | **`939.30s` (`15m 46s`)** | **`2,118 MiB`** |
 
 ## Prepare Model Files
 
@@ -62,9 +72,9 @@ models/
 
 ## Architecture
 
-1. **Stage 1 — Text Encoder (`Qwen3.5-9B`)**: 32 layers in a 3:1 hybrid layout (24 `GatedDeltaNet` linear recurrent attention layers + 8 `Gated Full Attention` layers with partial RoPE), streamed layer-by-layer with row-by-row `embed_tokens` lookup.
-2. **Stage 2 — Diffusion Transformer (5B Single-Stream DiT)**: 42 joint image/text blocks (`hidden_size = 3072`, `num_heads = 24`, `ffn_size = 8192`) with 4D RoPE, AdaLN, `_situ` activation, `uncond_skip_layers = {22}` CFG, and nearest-grid Flow-Matching Euler scheduling (`shift = 5.0`).
-3. **Stage 3 — Image Decoder (`FLUX.2 VAE`)**: 128-channel packed latents (spatial stride 16) with batch-norm denormalization, 2×2 unpatchify, and overlapped cosine-feathered tiled decoding (`32×32` latent tiles = `512×512` RGB tiles).
+1. **Stage 1 — Text Encoder (`Qwen3.5-9B`)**: 32 layers in a 3:1 hybrid layout (24 `GatedDeltaNet` linear recurrent attention layers + 8 `Gated Full Attention` layers with partial RoPE), streamed layer-by-layer in native BF16 with batched `cond`/`uncond` Vulkan `Gemm` projections.
+2. **Stage 2 — Diffusion Transformer (5B Single-Stream DiT)**: 42 joint image/text blocks (`hidden_size = 3072`, `num_heads = 24`, `ffn_size = 8192`) with fused `Gemm_qkv`, `MossQKRopeNorm`, `MossFlashAttention` (cached-Q cooperative BF16 FlashAttention), `MossFusedFfnUpGate` (`SiTU` epilogue), `uncond_skip_layers = {22}` Layer-Major CFG, and nearest-grid Flow-Matching Euler scheduling (`shift = 5.0`).
+3. **Stage 3 — Image Decoder (`FLUX.2 VAE`)**: 128-channel packed latents (spatial stride 16) with batch-norm denormalization, 2×2 unpatchify, and adaptive overlapped cosine-feathered tiled decoding (`tile = 32` or `48` latents, `overlap = 8`).
 
 ## Usage
 
@@ -117,7 +127,7 @@ moss-ncnn-vulkan -s 1024,1024 --estimate-memory
 
 ## Memory & Resolution Notes
 
-- **6 GB VRAM + 32 GB RAM**: Stage 1 (`Qwen3.5-9B`) streams 1 layer at a time (~2–3 GB VRAM). Stage 2 (`5B DiT`) caches the 42 BF16 blocks in RAM (~10.2 GB) when >= 12 GiB RAM is free, pins ~15/42 blocks in VRAM (`~260 MiB/layer`), and streams the remaining layers. Stage 3 (`FLUX.2 VAE`) uses tiled decoding (~1.5–2.0 GB VRAM).
+- **6 GB VRAM + 32 GB RAM**: Stage 1 (`Qwen3.5-9B`) streams 1 layer at a time in native BF16 (`PeakRAM ~0.48 GiB`). Stage 2 (`5B DiT`) caches the 42 pre-packed BF16 blocks in Host-Visible Vulkan memory (~10.6 GiB RAM) and either pins layers directly in VRAM (512×512 / 1024×1024) or stages them through a 1-slot Device-Local VRAM buffer with Layer-Major CFG (2048×2048 in `2,118 MiB` VRAM). Stage 3 (`FLUX.2 VAE`) uses adaptive overlapped tiled decoding.
 - **2K / 4K Scaling**: Increasing resolution scales DiT token count quadratically (`4,096` tokens at 1024×1024, `16,384` at 2048×2048, `65,536` at 4096×4096), increasing DiT activation memory (`O(N)`) and attention compute (`O(N^2)`). Note that MOSS-Image's native scheduler prior is `max_image_seq_len = 4096` (1024×1024).
 
 ## Build from Source
