@@ -65,12 +65,6 @@ Download the official `OpenMOSS-Team/MOSS-Image-SFT` weights (~25.4 GiB):
 hf download OpenMOSS-Team/MOSS-Image-SFT --local-dir models/MOSS-Image-SFT
 ```
 
-## Architecture
-
-1. **Stage 1 — Text Encoder (`Qwen3.5-9B`)**: 32 layers in a 3:1 hybrid layout (24 `GatedDeltaNet` linear recurrent attention layers + 8 `Gated Full Attention` layers with partial RoPE), streamed layer-by-layer in native BF16 with batched `cond`/`uncond` Vulkan `Gemm` projections.
-2. **Stage 2 — Diffusion Transformer (5B Single-Stream DiT)**: 42 joint image/text blocks (`hidden_size = 3072`, `num_heads = 24`, `ffn_size = 8192`) with fused `Gemm_qkv`, `MossQKRopeNorm`, `MossFlashAttention` (cached-Q cooperative BF16 FlashAttention), `MossFusedFfnUpGate` (`SiTU` epilogue), `uncond_skip_layers = {22}` Layer-Major CFG, and nearest-grid Flow-Matching Euler scheduling (`shift = 5.0`).
-3. **Stage 3 — Image Decoder (`FLUX.2 VAE`)**: 128-channel packed latents (spatial stride 16) with batch-norm denormalization, 2×2 unpatchify, and adaptive overlapped cosine-feathered tiled decoding (`tile = 32` or `48` latents, `overlap = 8`).
-
 ## Usages
 
 ### Requirements
@@ -163,7 +157,7 @@ cmake --build build --config Release --target moss_unit_tests --parallel
 
 ## Sample Images
 
-The examples below compare the official `moss-image-sft-1.0` cloud API (`512 × 512`, `seed: 42`) against `moss-ncnn-vulkan` running locally in unquantized BF16/FP32 (`512 × 512`, `25` steps, `--cfg 3.0`, `--shift 5.0`, `-r 42`). Expand any example for the full prompt and command.
+The examples below compare the official `moss-image-sft-1.0` cloud API (`512 × 512`, `seed: 42`) against `moss-ncnn-vulkan` running locally in unquantized BF16/FP32 (`512 × 512`, `25` steps, `--cfg 3.0`, `--shift 5.0`, `-r 42`).
 
 ### Landscape
 
@@ -282,3 +276,5 @@ moss-ncnn-vulkan \
 Source code in this repository is licensed under Apache-2.0. [Project license](LICENSE)
 
 Model weights are governed by the [OpenMOSS-Team/MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) license.
+
+> This repo is inspired by [h3-ncnn-vulkan](https://github.com/nihui/h3-ncnn-vulkan)
