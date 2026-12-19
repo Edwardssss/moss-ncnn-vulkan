@@ -6,26 +6,14 @@ moss-ncnn-vulkan uses [ncnn project](https://github.com/Tencent/ncnn) as the uni
 
 ## Features
 
-<table>
-<tr>
-<td>
-
-- **Native Precision**: Unquantized **BF16** `Qwen3.5-9B` text encoder & 5B DiT, **FP32** `FLUX.2 VAE`
-- **Vendor-Agnostic Vulkan**: Cooperative matrix acceleration (`VK_KHR_cooperative_matrix`) across NVIDIA, AMD, Intel, and Apple Silicon
-- **Fused Cooperative Kernels**: `MossFlashAttention` (cached-Q / prefetch-K), `MossFusedFfnUpGate` (`SiTU`), and fused QK-Norm/RoPE/AdaRMSNorm
-- **Lossless VRAM Staging**: Layer-Major CFG with 1-slot Device-Local VRAM DMA staging runs unquantized 2K in ~2.1 GiB VRAM
-
-</td>
-<td>
-
-- **Strict 3-Stage Isolation**: Text Encoder -> DiT -> Tiled VAE executed sequentially and released between stages
-- **Direct Safetensors Loading**: Reads official Hugging Face `.safetensors` shards without offline conversion
-- **Bilingual & JSON Layout Control**: Native support for dense Chinese/English typography and `yxyx` `abs_centralized` layouts
-- **Portable Executable**: Built-in 24-bit `.png` and `.ppm` writers
-
-</td>
-</tr>
-</table>
+- **BF16** text encoder (`Qwen3.5-9B`) and 5B DiT, **FP32** `FLUX.2 VAE`
+- **Vulkan** GPU acceleration with cooperative matrix (`VK_KHR_cooperative_matrix`)
+- **Portable** standalone executable
+- **No** CUDA, PyTorch, or Python dependency for inference
+- Automatic weight streaming, lossless VRAM staging, and tiled VAE decoding
+- Direct Hugging Face `.safetensors` loading
+- Bilingual (Chinese and English) text rendering and spatial JSON layout control
+- Built-in `.png` and `.ppm` output
 
 ## Benchmarks
 
@@ -37,7 +25,13 @@ Measured locally on **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, 32 GB DDR4,
 | `2048×2048` (10 steps, `--cfg 4.0`) | Initial Baseline (`InnerProduct`) | `126.71s` | `11,907.83s` (`~1,178s/step`) | `22.99s` | `12,058.96s` | `4,061 MiB` | — |
 | `2048×2048` (10 steps, `--cfg 4.0`) | **Current (`MossFlashAttention` + `MossFusedFfnUpGate` + Staging)** | **`69.33s`** | **`861.94s` (`47.07s` step 1)** | **`8.03s`** | **`939.30s` (`15m 46s`)** | **`2,118 MiB`** | — |
 
-## Prepare Model Files
+## Download
+
+Download the Linux x86-64 (glibc 2.28 or newer), macOS universal (Apple silicon and Intel), or Windows x86-64 ZIP from [GitHub Releases](https://github.com/Edwardssss/moss-ncnn-vulkan/releases). For a local build, see [Build from Source](#build-from-source).
+
+The release workflow builds all three packages from source and publishes them to GitHub Releases. [Release workflow](.github/workflows/release.yml)
+
+### Prepare Model Files
 
 Place the downloaded `models/` directory next to `moss-ncnn-vulkan` (`moss-ncnn-vulkan.exe` on Windows). The default model path is `models/MOSS-Image-SFT`. Set `-m` to use a different model directory.
 
@@ -195,7 +189,7 @@ moss-ncnn-vulkan \
 </tr>
 <tr>
 <td width="50%" valign="middle" align="center"><a href="images/landscape_official.png">Official MOSS-Image-SFT-1.0</a><br><img src="images/landscape_official.png" width="100%" alt="Official MOSS-Image-SFT-1.0 landscape"></td>
-<td width="50%" valign="middle" align="center"><a href="images/landscape.png">moss-ncnn-vulkan (Local Vulkan BF16)</a><br><img src="images/landscape.png" width="100%" alt="moss-ncnn-vulkan landscape"></td>
+<td width="50%" valign="middle" align="center"><a href="images/landscape.png">moss-ncnn-vulkan</a><br><img src="images/landscape.png" width="100%" alt="moss-ncnn-vulkan landscape"></td>
 </tr>
 </table>
 
@@ -223,7 +217,7 @@ moss-ncnn-vulkan \
 </tr>
 <tr>
 <td width="50%" valign="middle" align="center"><a href="images/abstract_official.png">Official MOSS-Image-SFT-1.0</a><br><img src="images/abstract_official.png" width="100%" alt="Official MOSS-Image-SFT-1.0 abstract"></td>
-<td width="50%" valign="middle" align="center"><a href="images/abstract.png">moss-ncnn-vulkan (Local Vulkan BF16)</a><br><img src="images/abstract.png" width="100%" alt="moss-ncnn-vulkan abstract"></td>
+<td width="50%" valign="middle" align="center"><a href="images/abstract.png">moss-ncnn-vulkan</a><br><img src="images/abstract.png" width="100%" alt="moss-ncnn-vulkan abstract"></td>
 </tr>
 </table>
 
@@ -251,7 +245,7 @@ moss-ncnn-vulkan \
 </tr>
 <tr>
 <td width="50%" valign="middle" align="center"><a href="images/ink_painting_official.png">Official MOSS-Image-SFT-1.0</a><br><img src="images/ink_painting_official.png" width="100%" alt="Official MOSS-Image-SFT-1.0 ink painting"></td>
-<td width="50%" valign="middle" align="center"><a href="images/ink_painting.png">moss-ncnn-vulkan (Local Vulkan BF16)</a><br><img src="images/ink_painting.png" width="100%" alt="moss-ncnn-vulkan ink painting"></td>
+<td width="50%" valign="middle" align="center"><a href="images/ink_painting.png">moss-ncnn-vulkan</a><br><img src="images/ink_painting.png" width="100%" alt="moss-ncnn-vulkan ink painting"></td>
 </tr>
 </table>
 
@@ -279,19 +273,9 @@ moss-ncnn-vulkan \
 </tr>
 <tr>
 <td width="50%" valign="middle" align="center"><a href="images/cute_cat_official.png">Official MOSS-Image-SFT-1.0</a><br><img src="images/cute_cat_official.png" width="100%" alt="Official MOSS-Image-SFT-1.0 cute cat"></td>
-<td width="50%" valign="middle" align="center"><a href="images/cute_cat.png">moss-ncnn-vulkan (Local Vulkan BF16)</a><br><img src="images/cute_cat.png" width="100%" alt="moss-ncnn-vulkan cute cat"></td>
+<td width="50%" valign="middle" align="center"><a href="images/cute_cat.png">moss-ncnn-vulkan</a><br><img src="images/cute_cat.png" width="100%" alt="moss-ncnn-vulkan cute cat"></td>
 </tr>
 </table>
-
-## Original MOSS-Image Project
-
-- [OpenMOSS/MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) — MOSS-Image model architecture and reference implementation
-- [OpenMOSS-Team/MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) — Official model checkpoint
-
-## Other Open-Source Code Used
-
-- Neural network inference and Vulkan shader compilation: [ncnn](https://github.com/Tencent/ncnn), [glslang](https://github.com/KhronosGroup/glslang)
-- Project structure, streaming architecture, and Vulkan/ncnn patterns: [nihui/h3-ncnn-vulkan](https://github.com/nihui/h3-ncnn-vulkan)
 
 ## License
 
