@@ -58,7 +58,7 @@ bool build_memory_plan(std::string& error, const RuntimeConfig& config, const Me
     const uint64_t te_min_weight_vram = prof.te_layer_bytes * 2;
     plan.text_encoder_ram = prof.te_weights + 1024ULL * kMiB;
     if (plan.ram_budget > 0 && plan.text_encoder_ram > plan.ram_budget && config.ram_budget == 0)
-        plan.text_encoder_ram = std::max(te_min_weight_vram + 1024ULL * kMiB, plan.ram_budget);
+        plan.text_encoder_ram = std::max<uint64_t>(te_min_weight_vram + uint64_t(1024) * kMiB, plan.ram_budget);
 
     if (prof.te_weights + te_workspace_vram <= planning_vram)
     {
