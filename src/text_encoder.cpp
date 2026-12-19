@@ -375,9 +375,9 @@ struct VulkanSession
         vk_opt.use_fp16_packed = false;
         vk_opt.use_fp16_storage = false;
         vk_opt.use_fp16_arithmetic = false;
-        vk_opt.use_bf16_storage = true;
-        vk_opt.use_bf16_packed = true;
-        vk_opt.use_cooperative_matrix = true;
+        vk_opt.use_bf16_storage = vkdev->info.support_bf16_storage();
+        vk_opt.use_bf16_packed = vkdev->info.support_bf16_packed();
+        vk_opt.use_cooperative_matrix = vkdev->info.support_VK_KHR_cooperative_matrix();
         vk_opt.use_packing_layout = false;
         vk_opt.use_local_pool_allocator = false;
         vk_opt.pipeline_cache = pipeline_cache.get();
@@ -400,6 +400,8 @@ struct VulkanSession
             pd.set(13, 1);
             if (gemm->load_param(pd) == 0 && gemm->create_pipeline(vk_opt) == 0)
                 gemm_ready = true;
+            else
+                gemm.reset();
         }
         return true;
     }

@@ -408,9 +408,20 @@ void configure_net_options(ncnn::Net& net, ncnn::VulkanDevice* vkdev, bool use_b
     (void)vk_ctx;
     (void)override_blob_allocator;
 #endif
-    net.opt.use_bf16_storage = use_bf16;
-    net.opt.use_bf16_packed = use_bf16;
-    net.opt.use_cooperative_matrix = true;
+    bool can_bf16_storage = use_bf16;
+    bool can_bf16_packed = use_bf16;
+    bool can_cm = false;
+#if NCNN_VULKAN
+    if (vkdev != nullptr)
+    {
+        can_bf16_storage = use_bf16 && vkdev->info.support_bf16_storage();
+        can_bf16_packed = use_bf16 && vkdev->info.support_bf16_packed();
+        can_cm = vkdev->info.support_VK_KHR_cooperative_matrix();
+    }
+#endif
+    net.opt.use_bf16_storage = can_bf16_storage;
+    net.opt.use_bf16_packed = can_bf16_packed;
+    net.opt.use_cooperative_matrix = can_cm;
     net.opt.use_fp16_packed = false;
     net.opt.use_fp16_storage = false;
     net.opt.use_fp16_arithmetic = false;
@@ -1313,9 +1324,11 @@ bool forward_prepared(std::string& error, const RuntimeConfig& config, const Sha
     const int width = hidden_states.w;
     std::unordered_set<int> skip_set(skip_layers.begin(), skip_layers.end());
     ncnn::VulkanDevice* vkdev = vk_ctx ? vk_ctx->vkdev : nullptr;
-    const bool use_bf16 = (config.precision == PrecisionMode::BF16);
-
-    // 4. Execute Tier 1 (VRAM) & Tier 2 (Host-Visible) pre-packed layers, then Tier 3 (Streamed).
+    bool use_bf16 = (config.precision == PrecisionMode::BF16);
+#if NCNN_VULKAN
+    if (vkdev != nullptr && !vkdev->info.support_bf16_storage())
+        use_bf16 = false;
+#endif
     // Keep activations and modulation tensors on GPU across all resident layers to avoid per-layer CPU<->GPU copies.
 #if NCNN_VULKAN
     const bool use_gpu_chain = (vkdev != nullptr && vk_ctx != nullptr && vk_ctx->blob_vkallocator != nullptr
@@ -1526,8 +1539,9 @@ bool bench_dit_layer_2k(std::string& error, const std::string& model_dir)
     xfer_opt.blob_vkallocator = vk_ctx.blob_vkallocator;
     xfer_opt.workspace_vkallocator = vk_ctx.blob_vkallocator;
     xfer_opt.staging_vkallocator = vk_ctx.staging_vkallocator;
-    xfer_opt.use_bf16_storage = true;
-    xfer_opt.use_bf16_packed = true;
+    const bool bench_bf16 = vk_ctx.vkdev->info.support_bf16_storage();
+    xfer_opt.use_bf16_storage = bench_bf16;
+    xfer_opt.use_bf16_packed = bench_bf16 && vk_ctx.vkdev->info.support_bf16_packed();
     xfer_opt.use_fp16_packed = false;
     xfer_opt.use_fp16_storage = false;
     xfer_opt.use_fp16_arithmetic = false;
@@ -1669,7 +1683,11 @@ bool DitRunner::forward_single(std::string& error, const RuntimeConfig& config, 
         return false;
     VulkanRuntimeContext vk_ctx;
     vk_ctx.init(config.gpu);
-    const bool use_bf16 = (config.precision == PrecisionMode::BF16);
+    bool use_bf16 = (config.precision == PrecisionMode::BF16);
+#if NCNN_VULKAN
+    if (vk_ctx.vkdev != nullptr && !vk_ctx.vkdev->info.support_bf16_storage())
+        use_bf16 = false;
+#endif
     DitSharedWeights shared;
     if (!shared.load(error, store, vk_ctx.vkdev, use_bf16, &vk_ctx))
         return false;
@@ -1721,7 +1739,11 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
 
     VulkanRuntimeContext vk_ctx;
     vk_ctx.init(config.gpu);
-    const bool use_bf16 = (config.precision == PrecisionMode::BF16);
+    bool use_bf16 = (config.precision == PrecisionMode::BF16);
+#if NCNN_VULKAN
+    if (vk_ctx.vkdev != nullptr && !vk_ctx.vkdev->info.support_bf16_storage())
+        use_bf16 = false;
+#endif
 
     DitSharedWeights shared;
     if (!shared.load(error, store, vk_ctx.vkdev, use_bf16, &vk_ctx))
@@ -1776,7 +1798,8 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
                     static_cast<int>((effective_vram - reserve_bytes) / layer_bytes));
         }
 
-        const uint64_t host_limit = std::min(mem.ram_available, mem.host_visible_available);
+        const uint64_t host_limit = mem.shared_heap ? mem.ram_available
+                                                    : std::min(mem.ram_available, mem.host_visible_available);
         const uint64_t ram_reserve = 4096ULL * 1024ULL * 1024ULL;
         if (host_limit > ram_reserve)
             target_host_resident = std::min<int>(kDitLayers - target_vram_resident,
