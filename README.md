@@ -1,5 +1,8 @@
 # MOSS-Image ncnn Vulkan
 
+![CI](https://github.com/Edwardssss/moss-ncnn-vulkan/actions/workflows/CI.yml/badge.svg)
+![download](https://img.shields.io/github/downloads/Edwardssss/moss-ncnn-vulkan/total.svg)
+
 ncnn implementation of [MOSS-Image](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) for text-to-image generation and spatial JSON layout control.
 
 moss-ncnn-vulkan uses [ncnn project](https://github.com/Tencent/ncnn) as the universal neural network inference framework, running the unquantized **MOSS-Image-SFT** pipeline locally with zero Python, PyTorch, or CUDA runtime dependencies.
@@ -108,7 +111,7 @@ Usage: moss-ncnn-vulkan [options]
   -h                 show this help
   -p TEXT            text prompt
   --negative TEXT    negative prompt for CFG
-  --layout PATH      optional JSON layout specification file
+  --layout PATH      UTF-8 prompt or JSON layout file
   -o PATH            output image path (default: output.png)
   -s WIDTH,HEIGHT    output dimensions, multiples of 16 (default: 1024,1024)
   -l N               denoising steps (default: 50)

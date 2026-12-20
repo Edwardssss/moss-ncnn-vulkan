@@ -17,7 +17,7 @@ void print_usage()
         "  -h                 show this help\n"
         "  -p TEXT            text prompt\n"
         "  --negative TEXT    negative prompt for CFG\n"
-        "  --layout PATH      optional JSON layout specification file\n"
+        "  --layout PATH      UTF-8 prompt or JSON layout file\n"
         "  -o PATH            output image path (default: output.png)\n"
         "  -s WIDTH,HEIGHT    output dimensions, multiples of 16 (default: 1024,1024)\n"
         "  -l N               denoising steps (default: 50)\n"
