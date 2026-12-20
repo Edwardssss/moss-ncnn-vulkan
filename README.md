@@ -19,11 +19,12 @@ moss-ncnn-vulkan uses [ncnn project](https://github.com/Tencent/ncnn) as the uni
 
 Measured locally on **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, 32 GB DDR4, Windows 10)** using unquantized BF16 DiT & Text Encoder weights (`seed 42`):
 
-| Resolution | Configuration | Stage 1 (Text) | Stage 2 (DiT) | Stage 3 (VAE) | Total Time | Vulkan VRAM | Peak RAM |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `512×512` (25 steps, `--cfg 3.0`) | Fused DiT + Batched BF16 Text Encoder | `62.82–65.53s` | `194.08–203.00s` (`~3.28s/step`) | `2.92–3.44s` | `262.92–271.00s` | `3,497 MiB` | `7.61 GiB` |
-| `2048×2048` (10 steps, `--cfg 4.0`) | Initial Baseline (`InnerProduct`) | `126.71s` | `11,907.83s` (`~1,178s/step`) | `22.99s` | `12,058.96s` | `4,061 MiB` | — |
-| `2048×2048` (10 steps, `--cfg 4.0`) | **Current (`MossFlashAttention` + `MossFusedFfnUpGate` + Staging)** | **`69.33s`** | **`861.94s` (`47.07s` step 1)** | **`8.03s`** | **`939.30s` (`15m 46s`)** | **`2,118 MiB`** | — |
+| Resolution | Stage 1 (Text) | Stage 2 (DiT) | Stage 3 (VAE) | Total Time | Vulkan VRAM | Peak RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| `512×512` (25 steps, `--cfg 3.0`) | `62.82–65.53s` | `194.08–203.00s` (`~3.28s/step`) | `2.92–3.44s` | `262.92–271.00s` | `3,497 MiB` | `7.61 GiB` |
+| `2048×2048` (10 steps, `--cfg 4.0`) | `69.33s` | `861.94s` (`47.07s` step 1) | `8.03s` | `939.30s` (`15m 46s`) | `2,118 MiB` | `10.64 GiB` |
+
+> The memory planner automatically switches weight placement based on available VRAM and resolution. At `512×512`, it pins 13/42 DiT layers directly in Device-Local VRAM for higher throughput (`3,497 MiB` VRAM, `7.61 GiB` RAM). At `2048×2048`, to leave headroom for long-sequence activations, it keeps all 42 layers in Host-Visible RAM and stages them one layer at a time through a single Device-Local VRAM slot (`2,118 MiB` VRAM, `10.64 GiB` RAM).
 
 ## Download
 
