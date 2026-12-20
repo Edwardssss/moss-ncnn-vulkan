@@ -30,7 +30,7 @@ jobs:
     env:
       PACKAGENAME: ${{ needs.setup.outputs.APPNAME }}-${{ needs.setup.outputs.VERSION }}-linux
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         submodules: recursive
     - name: Install build dependencies
@@ -56,7 +56,7 @@ jobs:
         fi
         zip -9 -r "$PACKAGENAME.zip" "$PACKAGENAME"
     - name: upload
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ env.PACKAGENAME }}
         path: ${{ env.PACKAGENAME }}.zip
@@ -67,7 +67,7 @@ jobs:
     steps:
     - name: cache-openmp
       id: cache-openmp
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: openmp-install
         key: openmp-macos-${{ env.OPENMP_VERSION }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}
@@ -96,7 +96,7 @@ jobs:
         lipo -create install-x86_64/lib/libomp.a install-arm64/lib/libomp.a \
           -output openmp-install/lib/libomp.a
     - name: upload
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: openmp-macos
         path: openmp-install
@@ -108,11 +108,11 @@ jobs:
     env:
       PACKAGENAME: ${{ needs.setup.outputs.APPNAME }}-${{ needs.setup.outputs.VERSION }}-macos
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         submodules: recursive
     - name: download-openmp
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: openmp-macos
         path: openmp-install
@@ -159,7 +159,7 @@ jobs:
         fi
         zip -9 -r "$PACKAGENAME.zip" "$PACKAGENAME"
     - name: upload
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ env.PACKAGENAME }}
         path: ${{ env.PACKAGENAME }}.zip
@@ -173,7 +173,7 @@ jobs:
     steps:
     - name: Keep Unix line endings
       run: git config --global core.autocrlf false
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         submodules: recursive
     - name: Install build dependencies
@@ -207,7 +207,7 @@ jobs:
         fi
         zip -9 -r "$PACKAGENAME.zip" "$PACKAGENAME"
     - name: upload
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ env.PACKAGENAME }}
         path: ${{ env.PACKAGENAME }}.zip
@@ -220,13 +220,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: download
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         pattern: ${{ needs.setup.outputs.APPNAME }}-${{ needs.setup.outputs.VERSION }}-*
         path: artifacts
 
     - name: create-release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
         tag_name: v${{ needs.setup.outputs.VERSION }}
