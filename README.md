@@ -72,8 +72,7 @@ hf download OpenMOSS-Team/MOSS-Image-SFT --local-dir models/MOSS-Image-SFT
 
 - A Vulkan-capable GPU and driver.
 - Disk space for `models/MOSS-Image-SFT` (~25.4 GiB).
-- **6 GB VRAM + 32 GB RAM**: Stage 1 (`Qwen3.5-9B`) streams 1 layer at a time in native BF16 (`PeakRAM ~0.49 GiB`). Stage 2 (`5B DiT`) caches the 42 pre-packed BF16 blocks in Host-Visible Vulkan memory (~10.6 GiB RAM) and either pins layers directly in VRAM (`512×512` / `1024×1024`) or stages them through a 1-slot Device-Local VRAM buffer with Layer-Major CFG (`2048×2048` in `2,118 MiB` VRAM). Stage 3 (`FLUX.2 VAE`) uses adaptive overlapped tiled decoding.
-- **2K / 4K Scaling**: Increasing resolution scales DiT token count quadratically (`4,096` tokens at `1024×1024`, `16,384` at `2048×2048`, `65,536` at `4096×4096`), increasing DiT activation memory (`O(N)`) and attention compute (`O(N^2)`).
+- For `512×512` generation: at least **8 GiB** available RAM (`7.61 GiB` peak) and **4 GiB** available VRAM (`3,497 MiB` peak).
 
 ### Example Commands
 
