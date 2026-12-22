@@ -23,6 +23,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -505,6 +506,7 @@ void residual_add(ncnn::Mat& dst, const ncnn::Mat& src)
     const int n = dst.w * dst.h;
     float* d = dst;
     const float* s = src;
+#pragma omp parallel for schedule(static)
     for (int i = 0; i < n; i++)
         d[i] += s[i];
 }
@@ -751,40 +753,82 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
 
         if ((layer % 4) != 3)
         {
-            // Linear Attention: Gated DeltaNet
+            // Linear Attention: Gated DeltaNet with 1-ahead async weight prefetch
+            struct PrefetchMat
+            {
+                std::thread worker;
+                std::string err;
+                ncnn::Mat mat;
+                bool ok = false;
+                bool active = false;
+
+                void start(ShardReader& r, const std::string& name, std::vector<int32_t> shape)
+                {
+                    join();
+                    active = true;
+                    ok = false;
+                    err.clear();
+                    worker = std::thread([this, &r, name, shape]() {
+                        ok = r.load_mat_bf16(err, name, shape, mat);
+                    });
+                }
+
+                bool finish(std::string& out_err, ncnn::Mat& out_mat)
+                {
+                    if (!active)
+                        return false;
+                    if (worker.joinable())
+                        worker.join();
+                    active = false;
+                    if (!ok)
+                    {
+                        out_err = err;
+                        return false;
+                    }
+                    out_mat = std::move(mat);
+                    return true;
+                }
+
+                void join()
+                {
+                    if (worker.joinable())
+                        worker.join();
+                    active = false;
+                }
+
+                ~PrefetchMat() { join(); }
+            };
+
             std::vector<ncnn::Mat> qkvs, zs, as, bs;
-            {
-                ncnn::Mat w_qkv;
-                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_qkv.weight",
-                        { qkv_dim, kHiddenSize }, w_qkv))
-                    return false;
-                if (!run_linear_batch(norm_xs, w_qkv, qkvs))
-                    return false;
-            }
-            {
-                ncnn::Mat w_z;
-                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_z.weight",
-                        { v_dim, kHiddenSize }, w_z))
-                    return false;
-                if (!run_linear_batch(norm_xs, w_z, zs))
-                    return false;
-            }
-            {
-                ncnn::Mat w_a;
-                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_a.weight",
-                        { kDeltaNetVHeads, kHiddenSize }, w_a))
-                    return false;
-                if (!run_linear_batch(norm_xs, w_a, as))
-                    return false;
-            }
-            {
-                ncnn::Mat w_b;
-                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_b.weight",
-                        { kDeltaNetVHeads, kHiddenSize }, w_b))
-                    return false;
-                if (!run_linear_batch(norm_xs, w_b, bs))
-                    return false;
-            }
+            PrefetchMat pf;
+            ncnn::Mat w_qkv, w_z, w_a, w_b;
+            if (!reader.load_mat_bf16(error, prefix + ".linear_attn.in_proj_qkv.weight",
+                    { qkv_dim, kHiddenSize }, w_qkv))
+                return false;
+            pf.start(reader, prefix + ".linear_attn.in_proj_z.weight", { v_dim, kHiddenSize });
+            if (!run_linear_batch(norm_xs, w_qkv, qkvs))
+                return false;
+            w_qkv.release();
+
+            if (!pf.finish(error, w_z))
+                return false;
+            pf.start(reader, prefix + ".linear_attn.in_proj_a.weight", { kDeltaNetVHeads, kHiddenSize });
+            if (!run_linear_batch(norm_xs, w_z, zs))
+                return false;
+            w_z.release();
+
+            if (!pf.finish(error, w_a))
+                return false;
+            pf.start(reader, prefix + ".linear_attn.in_proj_b.weight", { kDeltaNetVHeads, kHiddenSize });
+            if (!run_linear_batch(norm_xs, w_a, as))
+                return false;
+            w_a.release();
+
+            if (!pf.finish(error, w_b))
+                return false;
+            if (!run_linear_batch(norm_xs, w_b, bs))
+                return false;
+            w_b.release();
             norm_xs.clear();
 
             std::vector<ncnn::Mat> gdn_outs(batch_size);
@@ -813,6 +857,7 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
                     return false;
                 }
 
+                pf.start(reader, prefix + ".linear_attn.out_proj.weight", { kHiddenSize, v_dim });
                 for (size_t b = 0; b < batch_size; ++b)
                 {
                     if (!gated_deltanet_forward(error, qkvs[b], zs[b], as[b], bs[b], conv_w, a_log, dt_bias, norm_w,
@@ -824,8 +869,7 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
             std::vector<ncnn::Mat> proj_outs;
             {
                 ncnn::Mat w_out;
-                if (!reader.load_mat_bf16(error, prefix + ".linear_attn.out_proj.weight",
-                        { kHiddenSize, v_dim }, w_out))
+                if (!pf.finish(error, w_out))
                     return false;
                 if (!run_linear_batch(gdn_outs, w_out, proj_outs))
                     return false;
@@ -835,32 +879,75 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
         }
         else
         {
-            // Full Attention: Gated GQA with partial RoPE + QK norm
+            // Full Attention: Gated GQA with partial RoPE + QK norm + 1-ahead async weight prefetch
+            struct PrefetchMat
+            {
+                std::thread worker;
+                std::string err;
+                ncnn::Mat mat;
+                bool ok = false;
+                bool active = false;
+
+                void start(ShardReader& r, const std::string& name, std::vector<int32_t> shape)
+                {
+                    join();
+                    active = true;
+                    ok = false;
+                    err.clear();
+                    worker = std::thread([this, &r, name, shape]() {
+                        ok = r.load_mat_bf16(err, name, shape, mat);
+                    });
+                }
+
+                bool finish(std::string& out_err, ncnn::Mat& out_mat)
+                {
+                    if (!active)
+                        return false;
+                    if (worker.joinable())
+                        worker.join();
+                    active = false;
+                    if (!ok)
+                    {
+                        out_err = err;
+                        return false;
+                    }
+                    out_mat = std::move(mat);
+                    return true;
+                }
+
+                void join()
+                {
+                    if (worker.joinable())
+                        worker.join();
+                    active = false;
+                }
+
+                ~PrefetchMat() { join(); }
+            };
+
             std::vector<ncnn::Mat> qgs, ks, vs;
-            {
-                ncnn::Mat w_q;
-                if (!reader.load_mat_bf16(error, prefix + ".self_attn.q_proj.weight",
-                        { 2 * full_q_dim, kHiddenSize }, w_q))
-                    return false;
-                if (!run_linear_batch(norm_xs, w_q, qgs))
-                    return false;
-            }
-            {
-                ncnn::Mat w_k;
-                if (!reader.load_mat_bf16(error, prefix + ".self_attn.k_proj.weight",
-                        { full_kv_dim, kHiddenSize }, w_k))
-                    return false;
-                if (!run_linear_batch(norm_xs, w_k, ks))
-                    return false;
-            }
-            {
-                ncnn::Mat w_v;
-                if (!reader.load_mat_bf16(error, prefix + ".self_attn.v_proj.weight",
-                        { full_kv_dim, kHiddenSize }, w_v))
-                    return false;
-                if (!run_linear_batch(norm_xs, w_v, vs))
-                    return false;
-            }
+            PrefetchMat pf;
+            ncnn::Mat w_q, w_k, w_v;
+            if (!reader.load_mat_bf16(error, prefix + ".self_attn.q_proj.weight",
+                    { 2 * full_q_dim, kHiddenSize }, w_q))
+                return false;
+            pf.start(reader, prefix + ".self_attn.k_proj.weight", { full_kv_dim, kHiddenSize });
+            if (!run_linear_batch(norm_xs, w_q, qgs))
+                return false;
+            w_q.release();
+
+            if (!pf.finish(error, w_k))
+                return false;
+            pf.start(reader, prefix + ".self_attn.v_proj.weight", { full_kv_dim, kHiddenSize });
+            if (!run_linear_batch(norm_xs, w_k, ks))
+                return false;
+            w_k.release();
+
+            if (!pf.finish(error, w_v))
+                return false;
+            if (!run_linear_batch(norm_xs, w_v, vs))
+                return false;
+            w_v.release();
             norm_xs.clear();
 
             ncnn::Mat q_norm_w;
@@ -871,6 +958,7 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
                 return false;
             }
 
+            pf.start(reader, prefix + ".self_attn.o_proj.weight", { kHiddenSize, full_q_dim });
             std::vector<ncnn::Mat> attn_outs(batch_size);
             for (size_t b = 0; b < batch_size; ++b)
             {
@@ -910,8 +998,7 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
             std::vector<ncnn::Mat> proj_outs;
             {
                 ncnn::Mat w_o;
-                if (!reader.load_mat_bf16(error, prefix + ".self_attn.o_proj.weight",
-                        { kHiddenSize, full_q_dim }, w_o))
+                if (!pf.finish(error, w_o))
                     return false;
                 if (!run_linear_batch(attn_outs, w_o, proj_outs))
                     return false;
@@ -920,7 +1007,7 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
                 residual_add(hiddens[b], proj_outs[b]);
         }
 
-        // Post-attention RMSNorm + SwiGLU MLP
+        // Post-attention RMSNorm + SwiGLU MLP with 1-ahead async weight prefetch
         std::vector<ncnn::Mat> mlp_ins(batch_size);
         {
             ncnn::Mat post_ln_w;
@@ -935,42 +1022,61 @@ bool TextEncoder::encode_batch(std::string& error, const RuntimeConfig& config,
 
         std::vector<ncnn::Mat> mlp_gates, mlp_ups;
         {
-            ncnn::Mat w_gate;
+            ncnn::Mat w_gate, w_up;
+            std::thread up_thr;
+            std::string up_err;
+            bool up_ok = false;
+
             if (!reader.load_mat_bf16(error, prefix + ".mlp.gate_proj.weight",
                     { kIntermediateSize, kHiddenSize }, w_gate))
                 return false;
-            if (!run_linear_batch(mlp_ins, w_gate, mlp_gates))
+            up_thr = std::thread([&]() {
+                up_ok = reader.load_mat_bf16(up_err, prefix + ".mlp.up_proj.weight",
+                    { kIntermediateSize, kHiddenSize }, w_up);
+            });
+            const bool gate_ok = run_linear_batch(mlp_ins, w_gate, mlp_gates);
+            up_thr.join();
+            w_gate.release();
+            if (!gate_ok)
                 return false;
-        }
-        {
-            ncnn::Mat w_up;
-            if (!reader.load_mat_bf16(error, prefix + ".mlp.up_proj.weight",
-                    { kIntermediateSize, kHiddenSize }, w_up))
+            if (!up_ok)
+            {
+                error = up_err;
                 return false;
+            }
             if (!run_linear_batch(mlp_ins, w_up, mlp_ups))
                 return false;
         }
         mlp_ins.clear();
 
+        ncnn::Mat w_down;
+        std::thread down_thr;
+        std::string down_err;
+        bool down_ok = false;
+        down_thr = std::thread([&]() {
+            down_ok = reader.load_mat_bf16(down_err, prefix + ".mlp.down_proj.weight",
+                { kHiddenSize, kIntermediateSize }, w_down);
+        });
         for (size_t b = 0; b < batch_size; ++b)
         {
             const int mlp_elems = mlp_gates[b].w * mlp_gates[b].h;
             float* g_ptr = mlp_gates[b];
             const float* u_ptr = mlp_ups[b];
+#pragma omp parallel for schedule(static)
             for (int idx = 0; idx < mlp_elems; idx++)
                 g_ptr[idx] = silu_f32(g_ptr[idx]) * u_ptr[idx];
             mlp_ups[b].release();
         }
+        down_thr.join();
+        if (!down_ok)
+        {
+            error = down_err;
+            return false;
+        }
 
         std::vector<ncnn::Mat> mlp_downs;
-        {
-            ncnn::Mat w_down;
-            if (!reader.load_mat_bf16(error, prefix + ".mlp.down_proj.weight",
-                    { kHiddenSize, kIntermediateSize }, w_down))
-                return false;
-            if (!run_linear_batch(mlp_gates, w_down, mlp_downs))
-                return false;
-        }
+        if (!run_linear_batch(mlp_gates, w_down, mlp_downs))
+            return false;
         for (size_t b = 0; b < batch_size; ++b)
             residual_add(hiddens[b], mlp_downs[b]);
     }
