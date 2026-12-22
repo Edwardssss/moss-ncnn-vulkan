@@ -6,9 +6,22 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <string_view>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace moss
 {
@@ -503,44 +516,128 @@ bool read_and_convert_to_f32(std::ifstream& stream, size_t count, float* values)
 
 SafeTensors::SafeTensors(std::string& error, const std::string& path)
     : path_(path)
-    , stream_(path, std::ios::binary | std::ios::ate)
 {
-    if (!stream_.is_open())
+    uint64_t file_size = 0;
+#if defined(_WIN32)
+    HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (fh != INVALID_HANDLE_VALUE)
     {
-        error = "cannot open safetensors file " + path;
-        return;
+        LARGE_INTEGER li = {};
+        if (GetFileSizeEx(fh, &li) && li.QuadPart >= 8)
+        {
+            HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (mh != nullptr)
+            {
+                void* view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+                if (view != nullptr)
+                {
+                    map_file_handle_ = fh;
+                    map_object_handle_ = mh;
+                    mapped_data_ = static_cast<const uint8_t*>(view);
+                    mapped_size_ = static_cast<uint64_t>(li.QuadPart);
+                    file_size = mapped_size_;
+                }
+                else
+                {
+                    CloseHandle(mh);
+                    CloseHandle(fh);
+                }
+            }
+            else
+            {
+                CloseHandle(fh);
+            }
+        }
+        else
+        {
+            CloseHandle(fh);
+        }
     }
-    const auto size = stream_.tellg();
-    if (size < 8)
+#elif defined(__linux__) || defined(__APPLE__)
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd >= 0)
     {
-        error = "invalid safetensors file " + path;
-        return;
+        struct stat st = {};
+        if (fstat(fd, &st) == 0 && st.st_size >= 8)
+        {
+            void* view = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+            if (view != MAP_FAILED)
+            {
+                madvise(view, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
+                map_fd_ = fd;
+                mapped_data_ = static_cast<const uint8_t*>(view);
+                mapped_size_ = static_cast<uint64_t>(st.st_size);
+                file_size = mapped_size_;
+            }
+            else
+            {
+                close(fd);
+            }
+        }
+        else
+        {
+            close(fd);
+        }
     }
+#endif
+
+    if (mapped_data_ == nullptr)
+    {
+        stream_.open(path, std::ios::binary | std::ios::ate);
+        if (!stream_.is_open())
+        {
+            error = "cannot open safetensors file " + path;
+            return;
+        }
+        const auto size = stream_.tellg();
+        if (size < 8)
+        {
+            error = "invalid safetensors file " + path;
+            return;
+        }
+        file_size = static_cast<uint64_t>(size);
+    }
+
     std::array<unsigned char, 8> prefix {};
-    stream_.seekg(0);
-    if (!stream_.read(reinterpret_cast<char*>(prefix.data()), prefix.size()))
+    if (mapped_data_ != nullptr)
     {
-        error = "cannot read safetensors file " + path;
-        return;
+        std::memcpy(prefix.data(), mapped_data_, prefix.size());
+    }
+    else
+    {
+        stream_.seekg(0);
+        if (!stream_.read(reinterpret_cast<char*>(prefix.data()), prefix.size()))
+        {
+            error = "cannot read safetensors file " + path;
+            return;
+        }
     }
     uint64_t header_size = 0;
     for (size_t i = 0; i < prefix.size(); i++)
         header_size |= static_cast<uint64_t>(prefix[i]) << (i * 8);
-    if (header_size > 100000000 || header_size + prefix.size() > static_cast<uint64_t>(size))
+    if (header_size > 100000000 || header_size + prefix.size() > file_size)
     {
         error = "invalid safetensors header in " + path;
         return;
     }
     const uint64_t data_offset = prefix.size() + header_size;
     std::string header(header_size, '\0');
-    if (!stream_.read(header.data(), static_cast<std::streamsize>(header.size())))
+    if (mapped_data_ != nullptr)
     {
-        error = "truncated safetensors header in " + path;
-        return;
+        std::memcpy(header.data(), mapped_data_ + prefix.size(), header.size());
+    }
+    else
+    {
+        if (!stream_.read(header.data(), static_cast<std::streamsize>(header.size())))
+        {
+            error = "truncated safetensors header in " + path;
+            return;
+        }
     }
 
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
-    if (!HeaderParser(error, header, path).parse(tensors, metadata, ranges, data_offset, static_cast<uint64_t>(size) - data_offset))
+    if (!HeaderParser(error, header, path).parse(tensors, metadata, ranges, data_offset, file_size - data_offset))
         return;
     std::sort(ranges.begin(), ranges.end());
     uint64_t expected = 0;
@@ -553,8 +650,25 @@ SafeTensors::SafeTensors(std::string& error, const std::string& path)
         }
         expected = range.second;
     }
-    if (data_offset + expected != static_cast<uint64_t>(size) || tensors.empty())
+    if (data_offset + expected != file_size || tensors.empty())
         error = "invalid safetensors payload in " + path;
+}
+
+SafeTensors::~SafeTensors()
+{
+#if defined(_WIN32)
+    if (mapped_data_ != nullptr)
+        UnmapViewOfFile(mapped_data_);
+    if (map_object_handle_ != nullptr)
+        CloseHandle(static_cast<HANDLE>(map_object_handle_));
+    if (map_file_handle_ != nullptr)
+        CloseHandle(static_cast<HANDLE>(map_file_handle_));
+#elif defined(__linux__) || defined(__APPLE__)
+    if (mapped_data_ != nullptr)
+        munmap(const_cast<uint8_t*>(mapped_data_), static_cast<size_t>(mapped_size_));
+    if (map_fd_ >= 0)
+        close(map_fd_);
+#endif
 }
 
 const SafeTensor* SafeTensors::tensor(std::string& error, const std::string& name) const
@@ -577,12 +691,54 @@ const SafeTensor* SafeTensors::tensor(std::string& error, const std::string& nam
 
 bool SafeTensors::read(const SafeTensor& tensor, uint64_t offset, size_t count, float* values) const
 {
-    if (!stream_.is_open() || offset > tensor.elements || count > tensor.elements - offset)
+    if ((mapped_data_ == nullptr && !stream_.is_open()) || offset > tensor.elements || count > tensor.elements - offset)
         return false;
     if (count == 0)
         return true;
 
     const size_t stride = element_size(tensor.type);
+    if (mapped_data_ != nullptr)
+    {
+        const uint8_t* src = mapped_data_ + tensor.offset + offset * stride;
+        if (tensor.type == SafeTensor::F32)
+        {
+            std::memcpy(values, src, count * stride);
+            return true;
+        }
+        if (tensor.type == SafeTensor::F16 || tensor.type == SafeTensor::BF16)
+        {
+            const uint16_t* packed = reinterpret_cast<const uint16_t*>(src);
+            const bool is_f16 = (tensor.type == SafeTensor::F16);
+#pragma omp parallel for schedule(static) if (count >= 65536)
+            for (int64_t i = 0; i < static_cast<int64_t>(count); ++i)
+                values[i] = is_f16 ? ncnn::float16_to_float32(packed[i])
+                                   : ncnn::bfloat16_to_float32(packed[i]);
+            return true;
+        }
+        if (tensor.type == SafeTensor::I8)
+        {
+            const int8_t* p = reinterpret_cast<const int8_t*>(src);
+            for (size_t i = 0; i < count; ++i)
+                values[i] = static_cast<float>(p[i]);
+            return true;
+        }
+        if (tensor.type == SafeTensor::U8)
+        {
+            const uint8_t* p = src;
+            for (size_t i = 0; i < count; ++i)
+                values[i] = static_cast<float>(p[i]);
+            return true;
+        }
+        if (tensor.type == SafeTensor::I64)
+        {
+            const int64_t* p = reinterpret_cast<const int64_t*>(src);
+            for (size_t i = 0; i < count; ++i)
+                values[i] = static_cast<float>(p[i]);
+            return true;
+        }
+        return false;
+    }
+
     stream_.clear();
     stream_.seekg(static_cast<std::streamoff>(tensor.offset + offset * stride));
     if (!stream_)
@@ -619,13 +775,18 @@ bool SafeTensors::read(const SafeTensor& tensor, uint64_t offset, size_t count, 
 
 bool SafeTensors::read_bf16(const SafeTensor& tensor, uint64_t offset, size_t count, uint16_t* values) const
 {
-    if (!stream_.is_open() || offset > tensor.elements || count > tensor.elements - offset)
+    if ((mapped_data_ == nullptr && !stream_.is_open()) || offset > tensor.elements || count > tensor.elements - offset)
         return false;
     if (count == 0)
         return true;
 
     if (tensor.type == SafeTensor::BF16)
     {
+        if (mapped_data_ != nullptr)
+        {
+            std::memcpy(values, mapped_data_ + tensor.offset + offset * sizeof(uint16_t), count * sizeof(uint16_t));
+            return true;
+        }
         stream_.clear();
         stream_.seekg(static_cast<std::streamoff>(tensor.offset + offset * sizeof(uint16_t)));
         return static_cast<bool>(stream_.read(reinterpret_cast<char*>(values),
@@ -654,12 +815,17 @@ bool SafeTensors::read_i64(const SafeTensor& tensor, uint64_t offset, size_t cou
 
 bool SafeTensors::read_raw(const SafeTensor& tensor, uint64_t offset, size_t count, void* values) const
 {
-    if (!stream_.is_open() || offset > tensor.elements || count > tensor.elements - offset)
+    if ((mapped_data_ == nullptr && !stream_.is_open()) || offset > tensor.elements || count > tensor.elements - offset)
         return false;
     if (count == 0)
         return true;
 
     const size_t stride = element_size(tensor.type);
+    if (mapped_data_ != nullptr)
+    {
+        std::memcpy(values, mapped_data_ + tensor.offset + offset * stride, count * stride);
+        return true;
+    }
     stream_.clear();
     stream_.seekg(static_cast<std::streamoff>(tensor.offset + offset * stride));
     return static_cast<bool>(stream_.read(reinterpret_cast<char*>(values), static_cast<std::streamsize>(count * stride)));

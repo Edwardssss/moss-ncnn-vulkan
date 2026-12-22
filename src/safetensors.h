@@ -34,6 +34,9 @@ class SafeTensors
 {
 public:
     SafeTensors(std::string& error, const std::string& path);
+    ~SafeTensors();
+    SafeTensors(const SafeTensors&) = delete;
+    SafeTensors& operator=(const SafeTensors&) = delete;
 
     const SafeTensor* tensor(std::string& error, const std::string& name) const;
     const SafeTensor* tensor(std::string& error, const std::string& name, const std::vector<int>& shape) const;
@@ -48,6 +51,11 @@ public:
 private:
     std::string path_;
     mutable std::ifstream stream_;
+    const uint8_t* mapped_data_ = nullptr;
+    uint64_t mapped_size_ = 0;
+    void* map_file_handle_ = nullptr;
+    void* map_object_handle_ = nullptr;
+    int map_fd_ = -1;
 };
 
 class ShardedSafeTensors
