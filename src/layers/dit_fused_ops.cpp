@@ -1231,8 +1231,11 @@ public:
                     {
                         const float* src = weight_raw_;
                         uint16_t* dst = weight_packed_;
-                        for (int col = 0; col < padded_n; col += bn)
+                        const int num_col_blocks = padded_n / bn;
+#pragma omp parallel for schedule(static)
+                        for (int col_idx = 0; col_idx < num_col_blocks; ++col_idx)
                         {
+                            const int col = col_idx * bn;
                             uint16_t* panel = dst + static_cast<size_t>(col) * in_dim_ * 2u;
                             for (int kb = 0; kb < in_dim_; kb += cm_k)
                             {
