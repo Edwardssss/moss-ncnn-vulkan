@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -838,8 +839,8 @@ public:
         MemoryDataReader dr(std::move(entries));
         auto net = std::make_unique<ncnn::Net>();
         configure_net_options(*net, vkdev, use_bf16, vk_ctx, weights_in_host_memory, override_blob_allocator);
-        const std::string param = build_single_block_param();
-        if (net->load_param_mem(param.c_str()) != 0 || net->load_model(dr) != 0)
+        static const std::string kParam = build_single_block_param();
+        if (net->load_param_mem(kParam.c_str()) != 0 || net->load_model(dr) != 0)
         {
             error = "failed to load resident DiT block net";
             return false;
@@ -899,17 +900,16 @@ public:
     }
 
 #if NCNN_VULKAN
-    bool run_gpu(std::string& error, ncnn::VulkanDevice* vkdev, const ncnn::VkMat& x_gpu,
+    bool record_run_gpu(std::string& error, ncnn::VkCompute& cmd, const ncnn::VkMat& x_gpu,
         const ncnn::VkMat& cos_gpu, const ncnn::VkMat& sin_gpu, const ncnn::VkMat& scale_a1_gpu,
         const ncnn::VkMat& shift_a_gpu, const ncnn::VkMat& gate_a_gpu, const ncnn::VkMat& scale_f1_gpu,
         const ncnn::VkMat& shift_f_gpu, const ncnn::VkMat& gate_f_gpu, ncnn::VkMat& out_gpu) const
     {
-        if (!net_ || vkdev == nullptr)
+        if (!net_)
         {
-            error = "resident DiT block net or Vulkan device is not ready";
+            error = "resident DiT block net is not ready";
             return false;
         }
-        ncnn::VkCompute cmd(vkdev);
         ncnn::Extractor ex = net_->create_extractor();
         ex.input("x", x_gpu);
         ex.input("cos", cos_gpu);
@@ -920,24 +920,45 @@ public:
         ex.input("scale_f1", scale_f1_gpu);
         ex.input("shift_f", shift_f_gpu);
         ex.input("gate_f", gate_f_gpu);
-        if (ex.extract("out", out_gpu, cmd) != 0 || cmd.submit_and_wait() != 0)
+        if (ex.extract("out", out_gpu, cmd) != 0)
         {
-            error = "failed executing resident DiT block net on GPU";
+            error = "failed recording resident DiT block net on GPU";
             return false;
         }
         return true;
     }
 
-    bool stage_weights_from(const DitBlockNet& src, ncnn::VulkanDevice* vkdev, const ncnn::Option& vram_opt)
+    bool run_gpu(std::string& error, ncnn::VulkanDevice* vkdev, const ncnn::VkMat& x_gpu,
+        const ncnn::VkMat& cos_gpu, const ncnn::VkMat& sin_gpu, const ncnn::VkMat& scale_a1_gpu,
+        const ncnn::VkMat& shift_a_gpu, const ncnn::VkMat& gate_a_gpu, const ncnn::VkMat& scale_f1_gpu,
+        const ncnn::VkMat& shift_f_gpu, const ncnn::VkMat& gate_f_gpu, ncnn::VkMat& out_gpu) const
     {
-        if (!net_ || !src.net_ || vkdev == nullptr)
+        if (vkdev == nullptr)
+        {
+            error = "Vulkan device is not ready";
+            return false;
+        }
+        ncnn::VkCompute cmd(vkdev);
+        if (!record_run_gpu(error, cmd, x_gpu, cos_gpu, sin_gpu, scale_a1_gpu, shift_a_gpu, gate_a_gpu,
+                scale_f1_gpu, shift_f_gpu, gate_f_gpu, out_gpu)
+            || cmd.submit_and_wait() != 0)
+        {
+            if (error.empty())
+                error = "failed executing resident DiT block net on GPU";
+            return false;
+        }
+        return true;
+    }
+
+    bool record_stage_weights_from(const DitBlockNet& src, ncnn::VkCompute& cmd, const ncnn::Option& vram_opt)
+    {
+        if (!net_ || !src.net_)
             return false;
         const auto& src_layers = src.net_->layers();
         const auto& dst_layers = net_->layers();
         if (src_layers.size() != dst_layers.size())
             return false;
 
-        ncnn::VkCompute cmd(vkdev);
         for (size_t i = 0; i < src_layers.size(); ++i)
         {
             ncnn::Layer* sl = src_layers[i];
@@ -965,6 +986,16 @@ public:
                     return false;
             }
         }
+        return true;
+    }
+
+    bool stage_weights_from(const DitBlockNet& src, ncnn::VulkanDevice* vkdev, const ncnn::Option& vram_opt)
+    {
+        if (vkdev == nullptr)
+            return false;
+        ncnn::VkCompute cmd(vkdev);
+        if (!record_stage_weights_from(src, cmd, vram_opt))
+            return false;
         return cmd.submit_and_wait() == 0;
     }
 #endif
@@ -1286,19 +1317,35 @@ struct DitGpuStepState
         return true;
     }
 
+    bool ensure_on_gpu(std::string& error, ncnn::VulkanDevice* vkdev, const ncnn::Mat& x_cpu)
+    {
+        if (x_on_gpu)
+            return true;
+        ncnn::VkCompute cmd(vkdev);
+        cmd.record_upload(x_cpu, x_gpu, xfer_opt);
+        if (cmd.submit_and_wait() != 0)
+        {
+            error = "failed re-uploading DiT activations to GPU";
+            return false;
+        }
+        x_on_gpu = true;
+        return true;
+    }
+
+    bool record_layer(std::string& error, ncnn::VkCompute& cmd, const DitBlockNet& bnet)
+    {
+        ncnn::VkMat next_x_gpu;
+        if (!bnet.record_run_gpu(error, cmd, x_gpu, cos_gpu, sin_gpu, scale_a1_gpu, shift_a_gpu, gate_a_gpu,
+                scale_f1_gpu, shift_f_gpu, gate_f_gpu, next_x_gpu))
+            return false;
+        x_gpu = std::move(next_x_gpu);
+        return true;
+    }
+
     bool run_layer(std::string& error, ncnn::VulkanDevice* vkdev, const DitBlockNet& bnet, const ncnn::Mat& x_cpu)
     {
-        if (!x_on_gpu)
-        {
-            ncnn::VkCompute cmd(vkdev);
-            cmd.record_upload(x_cpu, x_gpu, xfer_opt);
-            if (cmd.submit_and_wait() != 0)
-            {
-                error = "failed re-uploading DiT activations to GPU";
-                return false;
-            }
-            x_on_gpu = true;
-        }
+        if (!ensure_on_gpu(error, vkdev, x_cpu))
+            return false;
         ncnn::VkMat next_x_gpu;
         if (!bnet.run_gpu(error, vkdev, x_gpu, cos_gpu, sin_gpu, scale_a1_gpu, shift_a_gpu, gate_a_gpu,
                 scale_f1_gpu, shift_f_gpu, gate_f_gpu, next_x_gpu))
@@ -1806,43 +1853,62 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
                 static_cast<int>((host_limit - ram_reserve) / layer_bytes));
     }
 
+    const auto dit_load_t0 = std::chrono::steady_clock::now();
     std::vector<DitBlockNet> resident_nets(kDitLayers);
     std::vector<DitBlockWeights> cached_blocks;
 
-    int actual_vram = 0;
-    for (int layer_idx = 0; layer_idx < target_vram_resident; ++layer_idx)
-    {
-        DitBlockWeights lw;
-        if (!load_layer_weights(error, store, layer_idx, lw))
+    auto load_range_prefetched = [&](int begin_idx, int end_idx, bool host_visible, int& loaded_count) -> bool {
+        if (begin_idx >= end_idx)
+            return true;
+        DitBlockWeights cur_lw, next_lw;
+        std::string pf_err;
+        bool pf_ok = false;
+        std::thread pf_thr;
+        if (!load_layer_weights(error, store, begin_idx, cur_lw))
             return false;
-        std::string load_err;
-        if (resident_nets[static_cast<size_t>(layer_idx)].load(load_err, vk_ctx.vkdev, use_bf16, &vk_ctx, lw, false))
+        for (int layer_idx = begin_idx; layer_idx < end_idx; ++layer_idx)
         {
-            actual_vram++;
+            const bool has_next = (layer_idx + 1 < end_idx);
+            if (has_next)
+            {
+                pf_ok = false;
+                pf_err.clear();
+                pf_thr = std::thread([&, next_idx = layer_idx + 1]() {
+                    pf_ok = load_layer_weights(pf_err, store, next_idx, next_lw);
+                });
+            }
+            std::string load_err;
+            const bool ok = resident_nets[static_cast<size_t>(layer_idx)].load(
+                load_err, vk_ctx.vkdev, use_bf16, &vk_ctx, cur_lw, host_visible);
+            if (has_next && pf_thr.joinable())
+                pf_thr.join();
+            if (!ok)
+                break;
+            loaded_count++;
+            if (has_next)
+            {
+                if (!pf_ok)
+                {
+                    error = pf_err;
+                    return false;
+                }
+                cur_lw = std::move(next_lw);
+                next_lw = DitBlockWeights();
+            }
         }
-        else
-        {
-            break;
-        }
-    }
+        return true;
+    };
+
+    int actual_vram = 0;
+    if (!load_range_prefetched(0, target_vram_resident, false, actual_vram))
+        return false;
 
     int actual_host = 0;
     const int host_end = std::min(kDitLayers, actual_vram + target_host_resident);
-    for (int layer_idx = actual_vram; layer_idx < host_end; ++layer_idx)
-    {
-        DitBlockWeights lw;
-        if (!load_layer_weights(error, store, layer_idx, lw))
-            return false;
-        std::string load_err;
-        if (resident_nets[static_cast<size_t>(layer_idx)].load(load_err, vk_ctx.vkdev, use_bf16, &vk_ctx, lw, true))
-        {
-            actual_host++;
-        }
-        else
-        {
-            break;
-        }
-    }
+    if (!load_range_prefetched(actual_vram, host_end, true, actual_host))
+        return false;
+
+    const double dit_load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - dit_load_t0).count();
 
     const int placed_total = actual_vram + actual_host;
     const int streamed_total = kDitLayers - placed_total;
@@ -1864,9 +1930,9 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
     const std::vector<DitBlockWeights>* cache_ptr = cached_blocks.empty() ? nullptr : &cached_blocks;
 
     std::fprintf(stdout,
-        "DiT runtime plan: VRAM avail=%llu MiB, Tier1(VRAM)=%d/%d, Tier2(HostVis)=%d/%d, Tier3(Streamed)=%d/%d\n",
+        "DiT runtime plan: VRAM avail=%llu MiB, Tier1(VRAM)=%d/%d, Tier2(HostVis)=%d/%d, Tier3(Streamed)=%d/%d (load=%.2fs)\n",
         static_cast<unsigned long long>(effective_vram / (1024ULL * 1024ULL)),
-        actual_vram, kDitLayers, actual_host, kDitLayers, streamed_total, kDitLayers);
+        actual_vram, kDitLayers, actual_host, kDitLayers, streamed_total, kDitLayers, dit_load_sec);
     std::fflush(stdout);
 
 #if NCNN_VULKAN
@@ -1944,70 +2010,117 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
             stage_opt.use_fp16_arithmetic = false;
             stage_opt.use_packing_layout = false;
 
-            for (int layer_idx = 0; layer_idx < kDitLayers; ++layer_idx)
+            for (int layer_idx = 0; layer_idx < kDitLayers; )
             {
                 const bool run_uncond = do_cfg && (uncond_skip_set.count(layer_idx) == 0);
                 if (layer_idx < placed_total && resident_nets[static_cast<size_t>(layer_idx)].is_loaded())
                 {
                     const bool is_host = resident_nets[static_cast<size_t>(layer_idx)].is_host_visible();
-                    const DitBlockNet* active_net = &resident_nets[static_cast<size_t>(layer_idx)];
-                    double stage_ms = 0.0;
                     if (is_host && staging_slot.active)
                     {
-                        const auto t_s0 = std::chrono::steady_clock::now();
-                        if (!staging_slot.net.stage_weights_from(
-                                resident_nets[static_cast<size_t>(layer_idx)], vk_ctx.vkdev, stage_opt))
+                        // Fused Tier 2 command buffer: 1 submit_and_wait for DMA stage + cond + uncond.
+                        if (!cond_gpu.ensure_on_gpu(error, vk_ctx.vkdev, x_cond))
+                            return false;
+                        if (run_uncond && !uncond_gpu.ensure_on_gpu(error, vk_ctx.vkdev, x_uncond))
+                            return false;
+                        const auto t_l0 = std::chrono::steady_clock::now();
+                        ncnn::VkCompute cmd(vk_ctx.vkdev);
+                        if (!staging_slot.net.record_stage_weights_from(
+                                resident_nets[static_cast<size_t>(layer_idx)], cmd, stage_opt))
                         {
                             error = "failed staging DiT layer weights to VRAM";
                             return false;
                         }
-                        stage_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t_s0).count();
-                        active_net = &staging_slot.net;
-                    }
-
-                    const int forwards_in_layer = run_uncond ? 2 : 1;
-                    const double stage_share_ms = stage_ms / static_cast<double>(forwards_in_layer);
-
-                    const auto t_c0 = std::chrono::steady_clock::now();
-                    if (!cond_gpu.run_layer(error, vk_ctx.vkdev, *active_net, x_cond))
-                        return false;
-                    if (prof_ptr != nullptr)
-                    {
-                        const double ms = stage_share_ms + std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t_c0).count();
-                        if (is_host)
+                        if (!cond_gpu.record_layer(error, cmd, staging_slot.net))
+                            return false;
+                        if (run_uncond && !uncond_gpu.record_layer(error, cmd, staging_slot.net))
+                            return false;
+                        if (cmd.submit_and_wait() != 0)
                         {
+                            error = "failed executing fused Tier 2 DiT layer on GPU";
+                            return false;
+                        }
+                        if (prof_ptr != nullptr)
+                        {
+                            const int fwds = run_uncond ? 2 : 1;
+                            const double ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_l0).count();
                             prof_ptr->tier2_ms += ms;
-                            prof_ptr->tier2_count++;
+                            prof_ptr->tier2_count += fwds;
                         }
-                        else
-                        {
-                            prof_ptr->tier1_ms += ms;
-                            prof_ptr->tier1_count++;
-                        }
+                        ++layer_idx;
                     }
-
-                    if (run_uncond)
+                    else if (!is_host)
                     {
-                        const auto t_u0 = std::chrono::steady_clock::now();
-                        if (!uncond_gpu.run_layer(error, vk_ctx.vkdev, *active_net, x_uncond))
+                        // Batch up to 4 consecutive Tier 1 (VRAM-resident) layers into one VkCompute submission.
+                        constexpr int kTier1Batch = 4;
+                        int batch_end = layer_idx;
+                        int fwds = 0;
+                        while (batch_end < placed_total && batch_end < layer_idx + kTier1Batch
+                            && resident_nets[static_cast<size_t>(batch_end)].is_loaded()
+                            && !resident_nets[static_cast<size_t>(batch_end)].is_host_visible())
+                        {
+                            ++batch_end;
+                        }
+                        if (!cond_gpu.ensure_on_gpu(error, vk_ctx.vkdev, x_cond))
+                            return false;
+                        if (do_cfg && !uncond_gpu.ensure_on_gpu(error, vk_ctx.vkdev, x_uncond))
+                            return false;
+
+                        const auto t_b0 = std::chrono::steady_clock::now();
+                        ncnn::VkCompute cmd(vk_ctx.vkdev);
+                        for (int bi = layer_idx; bi < batch_end; ++bi)
+                        {
+                            const bool bi_uncond = do_cfg && (uncond_skip_set.count(bi) == 0);
+                            if (!cond_gpu.record_layer(error, cmd, resident_nets[static_cast<size_t>(bi)]))
+                                return false;
+                            ++fwds;
+                            if (bi_uncond)
+                            {
+                                if (!uncond_gpu.record_layer(error, cmd, resident_nets[static_cast<size_t>(bi)]))
+                                    return false;
+                                ++fwds;
+                            }
+                        }
+                        if (cmd.submit_and_wait() != 0)
+                        {
+                            error = "failed executing batched Tier 1 DiT layers on GPU";
+                            return false;
+                        }
+                        if (prof_ptr != nullptr)
+                        {
+                            const double ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_b0).count();
+                            prof_ptr->tier1_ms += ms;
+                            prof_ptr->tier1_count += fwds;
+                        }
+                        layer_idx = batch_end;
+                    }
+                    else
+                    {
+                        const DitBlockNet& active_net = resident_nets[static_cast<size_t>(layer_idx)];
+                        const auto t_c0 = std::chrono::steady_clock::now();
+                        if (!cond_gpu.run_layer(error, vk_ctx.vkdev, active_net, x_cond))
                             return false;
                         if (prof_ptr != nullptr)
                         {
-                            const double ms = stage_share_ms + std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t_u0).count();
-                            if (is_host)
+                            prof_ptr->tier2_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_c0).count();
+                            prof_ptr->tier2_count++;
+                        }
+                        if (run_uncond)
+                        {
+                            const auto t_u0 = std::chrono::steady_clock::now();
+                            if (!uncond_gpu.run_layer(error, vk_ctx.vkdev, active_net, x_uncond))
+                                return false;
+                            if (prof_ptr != nullptr)
                             {
-                                prof_ptr->tier2_ms += ms;
+                                prof_ptr->tier2_ms += std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_u0).count();
                                 prof_ptr->tier2_count++;
                             }
-                            else
-                            {
-                                prof_ptr->tier1_ms += ms;
-                                prof_ptr->tier1_count++;
-                            }
                         }
+                        ++layer_idx;
                     }
                 }
                 else
@@ -2055,6 +2168,7 @@ bool DitRunner::denoise(std::string& error, const RuntimeConfig& config, const G
                             prof_ptr->tier3_count++;
                         }
                     }
+                    ++layer_idx;
                 }
             }
 
