@@ -52,6 +52,7 @@ struct WeightEntry
     const uint16_t* bf16_data = nullptr;
     size_t count = 0;
     bool has_tag = false;
+    bool raw_bf16 = false;
 };
 
 class MemoryDataReader : public ncnn::DataReader
@@ -71,7 +72,7 @@ public:
         {
             const WeightEntry& e = entries_[entry_idx_];
             const size_t tag_bytes = e.has_tag ? 4u : 0u;
-            const bool is_bf16_raw = (e.bf16_data != nullptr && e.has_tag);
+            const bool is_bf16_raw = (e.bf16_data != nullptr && (e.has_tag || e.raw_bf16));
             const size_t raw_bytes = is_bf16_raw ? (e.count * sizeof(uint16_t)) : (e.count * sizeof(float));
             const size_t data_bytes = is_bf16_raw ? ((raw_bytes + 3u) & ~size_t(3u)) : raw_bytes;
             const size_t entry_bytes = tag_bytes + data_bytes;
@@ -159,7 +160,12 @@ WeightEntry f32_entry(const std::vector<float>& vec, bool has_tag)
 
 WeightEntry bf16_entry(const std::vector<uint16_t>& vec, bool has_tag)
 {
-    return WeightEntry { nullptr, vec.data(), vec.size(), has_tag };
+    return WeightEntry { nullptr, vec.data(), vec.size(), has_tag, false };
+}
+
+WeightEntry bf16_raw_entry(const std::vector<uint16_t>& vec)
+{
+    return WeightEntry { nullptr, vec.data(), vec.size(), false, true };
 }
 
 bool parse_index_json(std::string& error, const std::string& path, std::map<std::string, std::string>& weight_map)
@@ -781,14 +787,14 @@ bool single_block_forward_with_ctx(std::string& error, ncnn::VulkanDevice* vkdev
     entries.push_back(f32_entry(weights.k_norm, false));
     entries.push_back(bf16_entry(weights.o, true));
     entries.push_back(f32_entry(weights.norm2, false));
-    entries.push_back(bf16_entry(weights.ffn_up_gate, true));
+    entries.push_back(bf16_raw_entry(weights.ffn_up_gate));
     entries.push_back(bf16_entry(weights.ffn_down, true));
 
     MemoryDataReader dr(std::move(entries));
     ncnn::Net net;
     configure_net_options(net, vkdev, use_bf16, vk_ctx);
-    const std::string param = build_single_block_param();
-    if (net.load_param_mem(param.c_str()) != 0 || net.load_model(dr) != 0)
+    static const std::string kParam = build_single_block_param();
+    if (net.load_param_mem(kParam.c_str()) != 0 || net.load_model(dr) != 0)
     {
         error = "failed to load DiT block net";
         return false;
@@ -833,7 +839,7 @@ public:
         entries.push_back(f32_entry(weights.k_norm, false));
         entries.push_back(bf16_entry(weights.o, true));
         entries.push_back(f32_entry(weights.norm2, false));
-        entries.push_back(bf16_entry(weights.ffn_up_gate, true));
+        entries.push_back(bf16_raw_entry(weights.ffn_up_gate));
         entries.push_back(bf16_entry(weights.ffn_down, true));
 
         MemoryDataReader dr(std::move(entries));

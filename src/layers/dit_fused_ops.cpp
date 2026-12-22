@@ -1124,12 +1124,36 @@ public:
 
     int load_model(const ncnn::ModelBin& mb) override
     {
-        weight_raw_ = mb.load(in_dim_, 2 * ffn_dim_, 0);
-        return weight_raw_.empty() ? -100 : 0;
+        if ((in_dim_ % 2) != 0)
+            return -100;
+        // Load raw untagged BF16 bytes (2 bytes/elem) to avoid BF16->FP32->BF16 roundtrip.
+        weight_bf16_ = mb.load(in_dim_ / 2, 2 * ffn_dim_, 1);
+        weight_raw_.release();
+        return weight_bf16_.empty() ? -100 : 0;
+    }
+
+    bool ensure_weight_raw() const
+    {
+        if (!weight_raw_.empty())
+            return true;
+        if (weight_bf16_.empty())
+            return false;
+        weight_raw_.create(in_dim_, 2 * ffn_dim_, static_cast<size_t>(4u));
+        if (weight_raw_.empty())
+            return false;
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(weight_bf16_.data);
+        float* dst = weight_raw_;
+        const size_t total = static_cast<size_t>(in_dim_) * static_cast<size_t>(2 * ffn_dim_);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < static_cast<int64_t>(total); ++i)
+            dst[i] = ncnn::bfloat16_to_float32(src[i]);
+        return true;
     }
 
     int forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const override
     {
+        if (!ensure_weight_raw())
+            return -100;
         const int seq_len = bottom_blob.h;
         top_blob.create(ffn_dim_, seq_len, static_cast<size_t>(4u), opt.blob_allocator);
         if (top_blob.empty())
@@ -1229,7 +1253,7 @@ public:
                     weight_packed_.create(2 * padded_n * in_dim_, static_cast<size_t>(2u));
                     if (!weight_packed_.empty())
                     {
-                        const float* src = weight_raw_;
+                        const uint16_t* src = reinterpret_cast<const uint16_t*>(weight_bf16_.data);
                         uint16_t* dst = weight_packed_;
                         const int num_col_blocks = padded_n / bn;
 #pragma omp parallel for schedule(static)
@@ -1250,8 +1274,7 @@ public:
                                                 const int out = col + nb + j;
                                                 uint16_t val = 0;
                                                 if (out < ffn_dim_)
-                                                    val = ncnn::float32_to_bfloat16(
-                                                        src[static_cast<size_t>(bank * ffn_dim_ + out) * in_dim_ + kb + i]);
+                                                    val = src[static_cast<size_t>(bank * ffn_dim_ + out) * in_dim_ + kb + i];
                                                 *panel++ = val;
                                             }
                                         }
@@ -1274,6 +1297,7 @@ public:
                             tile_m_ = cm_m * sg_m * wg_m;
                             tile_n_ = bn;
                             local_x_ = cm_sg * wg_m * wg_n;
+                            weight_bf16_.release();
                             weight_raw_.release();
                             return 0;
                         }
@@ -1306,6 +1330,7 @@ public:
                                 tile_m_ = cm_m * sg_m * wg_m;
                                 tile_n_ = bn;
                                 local_x_ = cm_sg * wg_m * wg_n;
+                                weight_bf16_.release();
                                 weight_raw_.release();
                                 return 0;
                             }
@@ -1317,6 +1342,8 @@ public:
         }
 
         // Fallback: Gemm + MossSitu (for FP32 verification or non-BF16-CM GPUs)
+        if (!ensure_weight_raw())
+            return -1;
         gemm_fallback_ = (vkdev != nullptr) ? ncnn::create_layer_vulkan(ncnn::LayerType::Gemm)
                                             : ncnn::create_layer(ncnn::LayerType::Gemm);
         situ_fallback_ = new MossSitu();
@@ -1427,7 +1454,8 @@ public:
 private:
     int in_dim_ = 0;
     int ffn_dim_ = 0;
-    ncnn::Mat weight_raw_;
+    ncnn::Mat weight_bf16_;
+    mutable ncnn::Mat weight_raw_;
     ncnn::Mat weight_packed_;
     ncnn::Layer* gemm_fallback_ = nullptr;
     ncnn::Layer* situ_fallback_ = nullptr;
