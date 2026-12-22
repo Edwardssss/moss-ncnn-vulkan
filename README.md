@@ -24,10 +24,10 @@ Measured locally on **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, 32 GB DDR4,
 
 | Resolution | Stage 1 (Text) | Stage 2 (DiT) | Stage 3 (VAE) | Total Time | Vulkan VRAM | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|
-| `512×512` (25 steps, `--cfg 3.0`) | `62.82–65.53s` | `194.08–203.00s` (`~3.28s/step`) | `2.92–3.44s` | `262.92–271.00s` | `3,497 MiB` | `7.61 GiB` |
+| `512×512` (25 steps, `--cfg 3.0`) | `21.41s` | `107.34s` (`~3.03s/step`, `23.53s` load) | `2.48s` | `132.04s` (`2m 12s`) | `3,497 MiB` | `7.61 GiB`* |
 | `2048×2048` (10 steps, `--cfg 4.0`) | `69.33s` | `861.94s` (`47.07s` step 1) | `8.03s` | `939.30s` (`15m 46s`) | `2,118 MiB` | `10.64 GiB` |
 
-> The memory planner automatically switches weight placement based on available VRAM and resolution. At `512×512`, it pins 13/42 DiT layers directly in Device-Local VRAM for higher throughput (`3,497 MiB` VRAM, `7.61 GiB` RAM). At `2048×2048`, to leave headroom for long-sequence activations, it keeps all 42 layers in Host-Visible RAM and stages them one layer at a time through a single Device-Local VRAM slot (`2,118 MiB` VRAM, `10.64 GiB` RAM).
+> The memory planner automatically switches weight placement based on available VRAM and resolution. At `512×512`, it pins 13/42 DiT layers directly in Device-Local VRAM for higher throughput (`3,497 MiB` VRAM, `7.61 GiB` RAM). At `2048×2048`, to leave headroom for long-sequence activations, it keeps all 42 layers in Host-Visible RAM and stages them one layer at a time through a single Device-Local VRAM slot (`2,118 MiB` VRAM, `10.64 GiB` RAM). `*` Reported `Peak RAM` reflects private committed heap usage; OS-evictable file-backed `mmap` pages can increase the reported working set when free RAM is abundant.
 
 ## Download
 
